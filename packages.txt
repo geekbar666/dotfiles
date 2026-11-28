@@ -1,4 +1,5 @@
 # Debian 13 packages:  sudo apt install $(grep -v '^#' packages.txt)
+# Hyprland 0.55 (needed for the Lua config) comes from trixie-backports: sudo apt install -t trixie-backports hyprland hyprlock hypridle xdg-desktop-portal-hyprland
 hyprland hyprlock hypridle xdg-desktop-portal-hyprland
 waybar mako-notifier fuzzel wob
 foot kitty fish starship eza
