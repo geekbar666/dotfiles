@@ -1,0 +1,21 @@
+  Keyboard shortcuts
+
+  Super+Q            Terminal (foot)
+  Super+E            Browser (Helium)
+  Super+T            Files (yazi)
+  Super+Shift+Space  App launcher
+  Super+R            Run
+  Super+Shift+V      Clipboard history
+  Super+L            Lock
+  Super+C            Close window
+  Super+V            Float / tile window
+  Super+F            Full screen
+  Super+S            Resize mode (arrows, Esc)
+  Super+1..5         Go to workspace
+  Super+Shift+1..5   Move window to workspace
+  Super+Space        Hide / show the menu bar
+  Super+Shift+S      Screenshot (area)
+  Ctrl+Alt+W         Wallpaper
+  Alt+Tab            Next window
+
+  press any key

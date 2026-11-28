@@ -1,0 +1,8 @@
+#!/bin/sh
+if [ "$(nmcli -t -f WIFI radio)" = enabled ]; then
+    nmcli radio wifi off
+    ds msg "Wi-Fi Off" wifi true
+else
+    nmcli radio wifi on
+    ds msg "Wi-Fi On" wifi false
+fi

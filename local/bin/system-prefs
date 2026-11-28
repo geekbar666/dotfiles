@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+# system-prefs: System Preferences for the lite desktop, yazi-style, black & white (2026-11-27).
+#   Three columns like yazi (sections | settings | values), frame on the window edge.
+#   Opens from the top-left logo on the bar (ds prefs). Settings apply right away.
+#   Saved prefs: ~/.config/lite/prefs.json (re-applied at login by `system-prefs --apply`).
+#   Usage: system-prefs [section]      system-prefs --apply
+import curses, glob, json, os, re, shutil, subprocess, sys, textwrap, time
+
+HOME = os.path.expanduser("~")
+PREFS = HOME + "/.config/lite/prefs.json"
+WAYBAR = HOME + "/.config/waybar/config.jsonc"
+HYPRIDLE = HOME + "/.config/hypr/hypridle.conf"
+WALLS = HOME + "/Pictures/Wallpapers"
+EE_OUT = HOME + "/.config/easyeffects/output"
+EE_IN = HOME + "/.config/easyeffects/input"
+
+DEFAULTS = {"kbRepeatRate": 35, "kbRepeatDelay": 250, "mouseSens": 0.0, "mouseNatural": False, "tpNatural": False,
+            "tpTap": True, "tpDwt": False, "tpScroll": 1.0, "nightOn": False, "nightTemp": 4000,
+            "clock24h": False, "showDate": True, "showSeconds": False, "batteryPct": True,
+            "lockMin": 10, "screenOffMin": 11, "barFont": 15}
+
+# ------------------------------------------------------------------ helpers
+def sh(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip()
+    except Exception as e:
+        return 1, str(e)
+
+def bg(cmd):
+    subprocess.Popen(cmd, shell=isinstance(cmd, str), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+def load_prefs():
+    p = dict(DEFAULTS)
+    try:
+        with open(PREFS) as f: p.update(json.load(f))
+    except Exception: pass
+    return p
+
+P = load_prefs()
+def save_prefs():
+    os.makedirs(os.path.dirname(PREFS), exist_ok=True)
+    with open(PREFS, "w") as f: json.dump(P, f, indent=2)
+
+def lua_b(v): return "true" if v else "false"
+def apply_input():
+    sh(["hyprctl", "eval", "hl.config({ input = { repeat_rate = %d, repeat_delay = %d, sensitivity = %.2f, natural_scroll = %s, "
+        "touchpad = { natural_scroll = %s, tap_to_click = %s, disable_while_typing = %s, scroll_factor = %.2f } } })" % (
+        P["kbRepeatRate"], P["kbRepeatDelay"], P["mouseSens"], lua_b(P["mouseNatural"]), lua_b(P["tpNatural"]),
+        lua_b(P["tpTap"]), lua_b(P["tpDwt"]), P["tpScroll"])])
+
+def apply_night():
+    sh("pkill -x hyprsunset")
+    if P["nightOn"]: bg(["hyprsunset", "-t", str(P["nightTemp"])])
+
+def apply_bar():
+    try: t = open(WAYBAR).read()
+    except Exception: return
+    tm = ("%H:%M" if P["clock24h"] else "%I:%M") + (":%S" if P["showSeconds"] else "") + ("" if P["clock24h"] else " %p")
+    fmt = ("%a %d %b  " if P["showDate"] else "") + tm
+    t = re.sub(r'("clock": \{\s*"format": )"[^"]*"', lambda m: m.group(1) + '"{:' + fmt + '}"', t)
+    if P["showSeconds"] and '"interval"' not in t.split('"clock"')[1][:200]:
+        t = t.replace('"clock": {', '"clock": {\n        "interval": 1,', 1)
+    if not P["showSeconds"]:
+        t = re.sub(r'("clock": \{)\n        "interval": 1,', r'\1', t)
+    pct = " {capacity}%" if P["batteryPct"] else ""
+    bolt = " \uf0e7"
+    bat = t.split('"battery": {', 1)
+    if len(bat) == 2:
+        body, rest = bat[1].split("\n    }", 1)
+        body = re.sub(r'"format": "[^"]*"', '"format": "{icon}' + pct + '"', body)
+        body = re.sub(r'"format-full": "[^"]*"', '"format-full": "{icon}' + pct + '"', body)
+        body = re.sub(r'"format-(charging|plugged)": "[^"]*"', lambda m: '"format-%s": "{icon}%s%s"' % (m.group(1), bolt, pct), body)
+        t = bat[0] + '"battery": {' + body + "\n    }" + rest
+    open(WAYBAR, "w").write(t)
+    sh("pkill -SIGUSR2 -x waybar")
+
+WAYBAR_CSS = HOME + "/.config/waybar/style.css"
+def apply_bar_font():
+    try: css = open(WAYBAR_CSS).read()
+    except Exception: return
+    css = re.sub(r"(\*\s*\{[^}]*?font-size:\s*)[\d.]+px", lambda m: m.group(1) + "%dpx" % P["barFont"], css, count=1)
+    open(WAYBAR_CSS, "w").write(css)
+    sh("pkill -x waybar"); bg(["waybar"])   # full restart: waybar's quick reload doesn't re-apply fonts reliably
+
+def apply_idle():
+    lines = ["# Lite desktop idle, written by system-prefs (%s)" % time.strftime("%Y-%m-%d"),
+             "general {", "    lock_cmd = pidof hyprlock || hyprlock", "    before_sleep_cmd = loginctl lock-session",
+             "    after_sleep_cmd = hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })'", "}"]
+    if P["lockMin"]:
+        lines += ["listener {", "    timeout = %d" % (P["lockMin"] * 60), "    on-timeout = loginctl lock-session", "}"]
+    if P["screenOffMin"]:
+        lines += ["listener {", "    timeout = %d" % (P["screenOffMin"] * 60),
+                  "    on-timeout = hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })'",
+                  "    on-resume = hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })'", "}"]
+    open(HYPRIDLE, "w").write("\n".join(lines) + "\n")
+    sh("pkill -x hypridle"); bg(["hypridle"])
+
+def apply_all():
+    apply_input(); apply_night()
+
+# ------------------------------------------------------------------ live getters / setters
+def vol(dev):
+    rc, o = sh(["wpctl", "get-volume", dev])
+    m = re.search(r"([\d.]+)", o)
+    return (round(float(m.group(1)) * 100) if m else 0), ("MUTED" in o)
+def wifi_on(): return sh("nmcli -t radio wifi")[1] == "enabled"
+def wifi_name():
+    rc, o = sh("nmcli -t -f ACTIVE,SSID dev wifi | grep '^yes:' | head -1 | cut -d: -f2-")
+    return o or "not connected"
+def bt_on(): return "Powered: yes" in sh("bluetoothctl show")[1]
+def brightness():
+    rc, o = sh("brightnessctl -m");
+    try: return int(o.split(",")[3].rstrip("%"))
+    except Exception: return 0
+def power_mode(): return sh("powerprofilesctl get")[1]
+def wallpaper():
+    rc, o = sh("awww query"); m = re.search(r"image: (.*)$", o)
+    return os.path.basename(m.group(1)) if m else ""
+def walls(): return sorted(os.path.basename(f) for f in glob.glob(WALLS + "/*") if re.search(r"\.(png|jpe?g|webp|gif)$", f, re.I))
+def ee_presets(d): return sorted(os.path.splitext(os.path.basename(f))[0] for f in glob.glob(d + "/*.json"))
+def ee_active(kind):
+    rc, o = sh(["easyeffects", "-s", kind]); return o
+def dnd(): return "do-not-disturb" in sh("makoctl mode")[1]
+
+def pref(key, after):
+    def g(): return P[key]
+    def s(v): P[key] = v; save_prefs(); after()
+    return g, s
+
+def setvol(dev, maxv):
+    def s(v): sh(["wpctl", "set-volume", "-l", str(maxv / 100), dev, "%d%%" % v])
+    return s
+
+# item: (label, type, spec, get, set, description)
+#   types: bool | enum | int | float | action | info
+def I(label, typ, spec, get, set_, desc): return {"label": label, "type": typ, "spec": spec, "get": get, "set": set_, "desc": desc}
+
+def run_inline(cmd):
+    def f(app):
+        app.suspend(cmd)
+    return f
+
+def confirm(label, cmd):
+    def f(app):
+        if app.ask(label + "? (y/n)"): bg(cmd)
+    return f
+
+def about_lines():
+    _, host = sh("hostname"); _, kern = sh("uname -r"); _, up = sh("uptime -p")
+    _, os_ = sh(". /etc/os-release; echo $PRETTY_NAME")
+    _, mem = sh("free -m | awk '/Mem:/{printf \"%.1f of %.1f GB used\", $3/1024, $2/1024}'")
+    _, cpu = sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2")
+    _, bat = sh("cat /sys/class/power_supply/BAT0/capacity 2>/dev/null")
+    _, full = sh("cat /sys/class/power_supply/BAT0/energy_full /sys/class/power_supply/BAT0/energy_full_design 2>/dev/null")
+    health = ""
+    try: a, b = map(int, full.split()); health = "%d%% health" % round(100 * a / b)
+    except Exception: pass
+    return [("Computer", host), ("System", os_), ("Kernel", kern), ("Processor", cpu.strip()), ("Memory", mem),
+            ("Battery", (bat + "%  " + health).strip()), ("Uptime", up.replace("up ", ""))]
+
+def build():
+    S = []
+    S.append(("Power", [
+        I("Lock", "action", None, None, lambda app: bg(["ds", "lock"]), "Lock the screen."),
+        I("Sleep", "action", None, None, lambda app: bg(["systemctl", "suspend"]), "Suspend the laptop."),
+        I("Log Out", "action", None, None, confirm("Log out", ["hyprctl", "dispatch", "hl.dsp.exit()"]), "End the session (back to the lock screen)."),
+        I("Restart", "action", None, None, confirm("Restart", ["systemctl", "reboot"]), "Restart the laptop."),
+        I("Shut Down", "action", None, None, confirm("Shut down", ["systemctl", "poweroff"]), "Turn the laptop off."),
+    ]))
+    S.append(("Wi-Fi", [
+        I("Wi-Fi", "bool", None, wifi_on, lambda v: sh("nmcli radio wifi " + ("on" if v else "off")), "Turn the Wi-Fi radio on or off."),
+        I("Network", "info", None, wifi_name, None, "The network you are connected to."),
+        I("Networks…", "action", None, None, run_inline(["wifi-tui"]), "Pick a network (opens here)."),
+        I("Advanced (nmtui)…", "action", None, None, run_inline(["nmtui"]), "Edit connections, work/school logins, VPN."),
+    ]))
+    S.append(("Bluetooth", [
+        I("Bluetooth", "bool", None, bt_on, lambda v: sh("bluetoothctl power " + ("on" if v else "off")), "Turn Bluetooth on or off."),
+        I("Devices…", "action", None, None, run_inline(["bt-tui"]), "Pair and connect devices (opens here)."),
+    ]))
+    S.append(("Sound", [
+        I("Output volume", "int", (0, 150, 5), lambda: vol("@DEFAULT_AUDIO_SINK@")[0], setvol("@DEFAULT_AUDIO_SINK@", 150), "Speaker / headphone volume. Up to 150%."),
+        I("Mute output", "bool", None, lambda: vol("@DEFAULT_AUDIO_SINK@")[1], lambda v: sh(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if v else "0"]), "Silence the speakers."),
+        I("Input volume", "int", (0, 100, 5), lambda: vol("@DEFAULT_AUDIO_SOURCE@")[0], setvol("@DEFAULT_AUDIO_SOURCE@", 100), "Microphone level."),
+        I("Mute microphone", "bool", None, lambda: vol("@DEFAULT_AUDIO_SOURCE@")[1], lambda v: sh(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if v else "0"]), "Turn the mic off."),
+        I("Speaker effects", "enum", ee_presets(EE_OUT), lambda: ee_active("output"), lambda v: sh(["easyeffects", "-l", v]), "EasyEffects preset for the speakers."),
+        I("Mic effects", "enum", ee_presets(EE_IN), lambda: ee_active("input"), lambda v: sh(["easyeffects", "-l", v]), "EasyEffects preset for the microphone."),
+        I("Mixer…", "action", None, None, run_inline(["sound-tui"]), "Per-app volumes and devices (opens here)."),
+    ]))
+    S.append(("Display", [
+        I("Brightness", "int", (5, 100, 5), brightness, lambda v: sh(["brightnessctl", "-q", "set", "%d%%" % v]), "Screen brightness."),
+        I("Night light", "bool", None, *pref("nightOn", apply_night), "Warmer colours (hyprsunset)."),
+        I("Night light warmth (K)", "int", (2500, 6500, 250), *pref("nightTemp", apply_night), "Lower = warmer."),
+    ]))
+    S.append(("Battery", [
+        I("Power mode", "enum", ["power-saver", "balanced", "performance"], power_mode, lambda v: sh(["powerprofilesctl", "set", v]), "power-saver gives the longest battery life."),
+        I("Show percentage", "bool", None, *pref("batteryPct", apply_bar), "Battery % in the bar."),
+    ]))
+    S.append(("Wallpaper", [
+        I("Wallpaper", "enum", walls(), wallpaper, lambda v: sh(["awww", "img", os.path.join(WALLS, v), "--transition-type", "fade", "--transition-duration", "0.7"]), "Pictures in ~/Pictures/Wallpapers."),
+    ]))
+    S.append(("Menu Bar", [
+        I("24-hour clock", "bool", None, *pref("clock24h", apply_bar), "14:00 instead of 2:00 PM."),
+        I("Show date", "bool", None, *pref("showDate", apply_bar), "Date next to the clock."),
+        I("Show seconds", "bool", None, *pref("showSeconds", apply_bar), "Seconds in the clock."),
+        I("Font size (px)", "int", (11, 20, 1), *pref("barFont", apply_bar_font), "Text size in the menu bar. 15 matches the terminal."),
+        I("Hide / show bar", "action", None, None, lambda app: bg(["pkill", "-USR1", "-x", "waybar"]), "Same as Super+Space."),
+    ]))
+    S.append(("Notifications", [
+        I("Do Not Disturb", "bool", None, dnd, lambda v: sh("makoctl mode " + ("-a" if v else "-r") + " do-not-disturb"), "Hide notifications."),
+        I("Clear all", "action", None, None, lambda app: bg(["makoctl", "dismiss", "-a"]), "Dismiss every notification."),
+    ]))
+    S.append(("Lock & Idle", [
+        I("Lock after (min)", "enum", [0, 5, 10, 15, 30, 60], *pref("lockMin", apply_idle), "Lock when idle. 0 = never."),
+        I("Screen off after (min)", "enum", [0, 5, 10, 11, 15, 30, 60], *pref("screenOffMin", apply_idle), "Turn the screen off when idle. 0 = never."),
+        I("Lock now", "action", None, None, lambda app: bg(["ds", "lock"]), "Lock the screen."),
+    ]))
+    S.append(("Keyboard & Mouse", [
+        I("Key repeat rate", "int", (10, 80, 1), *pref("kbRepeatRate", apply_input), "Repeats per second when a key is held."),
+        I("Key repeat delay (ms)", "int", (150, 800, 25), *pref("kbRepeatDelay", apply_input), "Wait before a held key repeats."),
+        I("Pointer speed", "float", (-1.0, 1.0, 0.1), *pref("mouseSens", apply_input), "0 = default."),
+        I("Mouse natural scroll", "bool", None, *pref("mouseNatural", apply_input), "Content follows the wheel."),
+        I("Touchpad natural scroll", "bool", None, *pref("tpNatural", apply_input), "Content follows your fingers."),
+        I("Tap to click", "bool", None, *pref("tpTap", apply_input), "Tap the touchpad to click."),
+        I("Disable while typing", "bool", None, *pref("tpDwt", apply_input), "Ignore the touchpad while typing."),
+        I("Touchpad scroll speed", "float", (0.2, 3.0, 0.1), *pref("tpScroll", apply_input), "Scroll speed multiplier."),
+    ]))
+    S.append(("About", []))
+    return S
+
+# ------------------------------------------------------------------ UI
+def fmt(it, v):
+    t = it["type"]
+    if v is None: return ""
+    if t == "bool": return "on" if v else "off"
+    if t == "float": return ("%.2f" % v).rstrip("0").rstrip(".")
+    if t == "int" and it["label"].endswith("volume"): return "%d%%" % v
+    if t == "int" and it["label"] == "Brightness": return "%d%%" % v
+    if t == "enum" and v == 0 and "min" in it["label"]: return "never"
+    return str(v)
+
+def values(it):
+    t, sp = it["type"], it["spec"]
+    if t == "bool": return [True, False]
+    if t == "enum": return list(sp)
+    if t in ("int", "float"):
+        lo, hi, st = sp; out, x = [], lo
+        while x <= hi + 1e-9: out.append(round(x, 3) if t == "float" else int(round(x))); x += st
+        return out
+    return []
+
+def same(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool): return abs(a - b) < 1e-6
+    return a == b
+
+class App:
+    def __init__(self, w, start):
+        self.w = w; self.S = build(); self.level = 0; self.cur = [0, 0, 0]; self.off = [0, 0, 0]
+        self.msg = ""; self.cache = {}; self.cache_t = 0; self.help = False
+        names = [s[0].lower() for s in self.S]
+        if start and start.lower() in names:
+            self.cur[0] = names.index(start.lower()); self.level = 1 if self.S[self.cur[0]][1] else 0
+
+    def items(self): return self.S[self.cur[0]][1]
+    def item(self):
+        its = self.items(); return its[self.cur[1]] if its and self.cur[1] < len(its) else None
+
+    def val(self, it):
+        if it["get"] is None: return None
+        k = id(it)
+        if k not in self.cache or time.time() - self.cache_t > 3:
+            if time.time() - self.cache_t > 3: self.cache = {}; self.cache_t = time.time()
+            try: self.cache[k] = it["get"]()
+            except Exception: self.cache[k] = None
+        return self.cache[k]
+
+    def setv(self, it, v):
+        try: it["set"](v)
+        except Exception as e: self.msg = str(e)[:60]; return
+        self.cache.pop(id(it), None); self.msg = "%s → %s" % (it["label"], fmt(it, v))
+        if it["type"] == "bool" or it["type"] == "enum": time.sleep(0.15)
+
+    def put(self, y, x, s, a=0, width=None):
+        h, W = self.w.getmaxyx()
+        if not (0 <= y < h and 0 <= x < W): return
+        lim = W - x - (1 if y == h - 1 else 0)
+        if width is not None: lim = min(lim, width)
+        if lim <= 0: return
+        try: self.w.addstr(y, x, str(s)[:lim], a)
+        except curses.error: pass
+
+    def col(self, x0, wd, rows, sel, lvl, active, top, hgt):
+        if sel is not None:
+            if sel < self.off[lvl]: self.off[lvl] = sel
+            if sel >= self.off[lvl] + hgt: self.off[lvl] = sel - hgt + 1
+        o = self.off[lvl] if sel is not None else 0
+        for i, (txt, right, attr) in enumerate(rows[o:o + hgt]):
+            idx = i + o
+            line = " " + txt
+            if right:
+                line = line + " " * max(1, wd - len(line) - len(right) - 1) + right + " "
+            line = line.ljust(wd)[:wd]
+            a = (curses.A_REVERSE | (curses.A_BOLD if active else 0)) if idx == sel else attr
+            self.put(top + i, x0, line, a, wd)
+
+    def sec_rows(self): return [(s[0], "", curses.A_BOLD) for s in self.S]
+    def item_rows(self, si):
+        out = []
+        for it in self.S[si][1]:
+            r = "↗" if it["type"] == "action" else fmt(it, self.val(it))
+            out.append((it["label"], r, 0))
+        return out
+    def value_rows(self, it):
+        v = self.val(it); out = []
+        for o in values(it):
+            m = "›" if same(o, v) else " "
+            out.append((m + " " + fmt(it, o), "", curses.A_BOLD if m == "›" else 0))
+        return out
+
+    def draw(self):
+        w = self.w; w.erase(); h, W = w.getmaxyx(); G = curses.color_pair(1)
+        if h < 10 or W < 50: self.put(0, 0, "window too small"); w.refresh(); return
+        # frame on the window edge
+        self.put(0, 0, "┌" + "─" * (W - 2) + "┐", G)
+        for y in range(1, h - 1): self.put(y, 0, "│", G); self.put(y, W - 1, "│", G)
+        self.put(h - 1, 0, "└" + "─" * (W - 2), G)
+        try: w.insstr(h - 1, W - 1, "┘", G)
+        except (curses.error, OverflowError): pass
+        path = " System Preferences › " + self.S[self.cur[0]][0] + (" › " + self.item()["label"] if self.level >= 1 and self.item() else "") + " "
+        self.put(0, 2, path, curses.A_BOLD, W - 4)
+        hint = " h/l move  ⏎ pick  ~ help  q quit "
+        self.put(h - 1, max(2, W - len(hint) - 2), hint, G)
+        if self.msg: self.put(h - 1, 2, " " + self.msg[: W - len(hint) - 8] + " ", 0)
+        top, hgt = 1, h - 2
+        inner = W - 2
+        c1 = max(16, inner * 2 // 9); c2 = max(26, inner * 4 // 9); c3 = inner - c1 - c2 - 2
+        x1, x2, x3 = 1, 1 + c1 + 1, 1 + c1 + 1 + c2 + 1
+        for y in range(top, top + hgt): self.put(y, x2 - 1, "│", G); self.put(y, x3 - 1, "│", G)
+        if self.level == 0:
+            self.col(x1, c1, [("System", "", curses.A_BOLD)], 0, 2, False, top, hgt)
+            self.col(x2, c2, self.sec_rows(), self.cur[0], 0, True, top, hgt)
+            self.preview_section(x3, c3, top, hgt)
+        elif self.level == 1:
+            self.col(x1, c1, self.sec_rows(), self.cur[0], 0, False, top, hgt)
+            self.col(x2, c2, self.item_rows(self.cur[0]), self.cur[1], 1, True, top, hgt)
+            self.preview_item(x3, c3, top, hgt)
+        else:
+            self.col(x1, c1, self.item_rows(self.cur[0]), self.cur[1], 1, False, top, hgt)
+            self.col(x2, c2, self.value_rows(self.item()), self.cur[2], 2, True, top, hgt)
+            self.preview_item(x3, c3, top, hgt)
+        if self.help: self.draw_help()
+        w.refresh()
+
+    def preview_section(self, x, wd, top, hgt):
+        G = curses.color_pair(1)
+        if self.S[self.cur[0]][0] == "About":
+            for i, (k, v) in enumerate(about_lines()[:hgt // 2]):
+                self.put(top + i * 2, x + 1, k, G, wd - 1); self.put(top + i * 2 + 1, x + 1, v, curses.A_BOLD, wd - 1)
+        else:
+            self.col(x, wd, self.item_rows(self.cur[0]), None, 2, False, top, hgt)
+
+    def preview_item(self, x, wd, top, hgt):
+        it = self.item(); G = curses.color_pair(1)
+        if not it: return
+        if self.level == 1 and it["type"] in ("bool", "enum", "int", "float"):
+            rows = self.value_rows(it)
+            idx = next((i for i, r in enumerate(rows) if r[0].startswith("›")), 0)
+            self.off[2] = max(0, idx - hgt // 2)
+            o = self.off[2]
+            for i, (t, _, a) in enumerate(rows[o:o + hgt]): self.put(top + i, x, (" " + t).ljust(wd), a, wd)
+            return
+        lines = [(it["label"], curses.A_BOLD), ("", 0)] + [(l, G) for l in textwrap.wrap(it["desc"], max(10, wd - 2))]
+        if it["type"] == "info": lines += [("", 0), (str(self.val(it)), curses.A_BOLD)]
+        if it["type"] == "action": lines += [("", 0), ("Enter to open", G)]
+        if self.level == 2:
+            vals = values(it); sel = vals[self.cur[2]] if self.cur[2] < len(vals) else None
+            lines += [("", 0), ("now  " + fmt(it, self.val(it)), 0), ("new  " + fmt(it, sel), curses.A_BOLD)]
+            if it["type"] in ("int", "float") and sel is not None:
+                lo, hi, _ = it["spec"]; bw = max(5, wd - 3); n = int(round((sel - lo) / (hi - lo) * bw)) if hi > lo else 0
+                lines += [("", 0), ("■" * n + "·" * (bw - n), 0)]
+        for i, (l, a) in enumerate(lines[:hgt]): self.put(top + i, x + 1, l, a, wd - 1)
+
+    HELP = [("j k / ↓ ↑", "move"), ("l / → / Enter", "open / pick"), ("h / ← / Esc", "back"), ("gg  G", "top / bottom"),
+            ("Space", "toggle on/off"), ("+  -", "change value in place"), ("q", "quit"), ("~ ?", "this help")]
+    def draw_help(self):
+        h, W = self.w.getmaxyx(); G = curses.color_pair(1)
+        bw, bh = min(44, W - 4), len(self.HELP) + 4; y0, x0 = (h - bh) // 2, (W - bw) // 2
+        for y in range(bh): self.put(y0 + y, x0, " " * bw)
+        self.put(y0, x0, "┌" + "─" * (bw - 2) + "┐", G); self.put(y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", G)
+        for y in range(1, bh - 1): self.put(y0 + y, x0, "│", G); self.put(y0 + y, x0 + bw - 1, "│", G)
+        self.put(y0, x0 + 2, " Keys ", curses.A_BOLD)
+        for i, (k, d) in enumerate(self.HELP): self.put(y0 + 2 + i, x0 + 3, k.ljust(16), curses.A_BOLD); self.put(y0 + 2 + i, x0 + 19, d, G)
+
+    def ask(self, q):
+        self.msg = q; self.draw()
+        ch = self.w.get_wch() if True else None
+        while ch == -1: ch = self.w.get_wch()
+        self.msg = ""
+        return ch in ("y", "Y")
+
+    def suspend(self, cmd):
+        curses.def_prog_mode(); curses.endwin()
+        try: subprocess.call(cmd)
+        except Exception: pass
+        curses.reset_prog_mode(); self.w.clear(); self.cache = {}
+
+    def count(self):
+        return [len(self.S), len(self.items()), len(values(self.item())) if self.item() else 0][self.level]
+
+    def move(self, d, absolute=None):
+        n = self.count()
+        if not n: return
+        self.cur[self.level] = absolute if absolute is not None else max(0, min(n - 1, self.cur[self.level] + d))
+        if self.level == 0: self.cur[1] = 0; self.off[1] = 0
+
+    def enter(self):
+        if self.level == 0:
+            if self.items(): self.level = 1
+            return
+        it = self.item()
+        if self.level == 1:
+            if it["type"] == "action": it["set"](self); return
+            if it["type"] == "info": return
+            vals = values(it); v = self.val(it)
+            self.cur[2] = next((i for i, o in enumerate(vals) if same(o, v)), 0); self.off[2] = 0; self.level = 2
+        else:
+            vals = values(it)
+            if vals: self.setv(it, vals[self.cur[2]])
+            self.level = 1
+
+    def step(self, d):
+        it = self.item()
+        if not it or it["type"] not in ("bool", "enum", "int", "float"): return
+        vals = values(it); v = self.val(it)
+        i = next((i for i, o in enumerate(vals) if same(o, v)), 0)
+        i = max(0, min(len(vals) - 1, i + d)) if it["type"] in ("int", "float") else (i + d) % len(vals)
+        self.setv(it, vals[i])
+
+def main(w):
+    curses.curs_set(0); curses.use_default_colors(); curses.set_escdelay(25)
+    curses.init_pair(1, 244 if curses.COLORS >= 256 else curses.COLOR_WHITE, -1)
+    w.timeout(1000); w.keypad(True)
+    app = App(w, sys.argv[1] if len(sys.argv) > 1 else "")
+    pending_g = False
+    while True:
+        try:
+            _sz = os.get_terminal_size(sys.stdout.fileno() if hasattr(sys.stdout, "fileno") else 1)
+            if (_sz.lines, _sz.columns) != w.getmaxyx(): curses.resizeterm(_sz.lines, _sz.columns)
+        except Exception: pass
+        app.draw()
+        try: ch = w.get_wch()
+        except curses.error: continue
+        if app.help: app.help = False; continue
+        if pending_g:
+            pending_g = False
+            if ch == "g": app.move(0, 0); continue
+        if ch == "q": break
+        elif ch in ("k", curses.KEY_UP): app.move(-1)
+        elif ch in ("j", curses.KEY_DOWN): app.move(1)
+        elif ch in ("l", curses.KEY_RIGHT, "\n", "\r", curses.KEY_ENTER): app.enter()
+        elif ch in ("h", curses.KEY_LEFT, "\x1b", curses.KEY_BACKSPACE, "\x7f"):
+            if app.level > 0: app.level -= 1
+            elif ch == "\x1b": break
+        elif ch == "g": pending_g = True
+        elif ch == "G": app.move(0, max(0, app.count() - 1))
+        elif ch == " " and app.level == 1:
+            it = app.item()
+            if it and it["type"] == "bool": app.setv(it, not app.val(it))
+            elif it and it["type"] == "action": it["set"](app)
+        elif ch in ("+", "=", "L") and app.level == 1: app.step(1)
+        elif ch in ("-", "_", "H") and app.level == 1: app.step(-1)
+        elif ch in ("~", "?"): app.help = True
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--apply":
+        apply_all(); sys.exit(0)
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(main)

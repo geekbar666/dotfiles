@@ -1,0 +1,13 @@
+#!/bin/sh
+level=$(brightnessctl -d tpacpi::kbd_backlight get) || exit 1
+
+case "$level" in
+    0) brightnessctl -d tpacpi::kbd_backlight set 1 ;;
+    1) brightnessctl -d tpacpi::kbd_backlight set 2 ;;
+    *) brightnessctl -d tpacpi::kbd_backlight set 0 ;;
+esac
+
+level=$(brightnessctl -d tpacpi::kbd_backlight get) || exit 1
+max=$(brightnessctl -d tpacpi::kbd_backlight max) || exit 1
+percent=$((level * 100 / max))
+ds msg "Keyboard Backlight ${percent}%" sun false

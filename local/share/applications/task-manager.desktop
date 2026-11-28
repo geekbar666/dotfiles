@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Task Manager
+Comment=See what's running (btop)
+Keywords=btop;processes;system monitor;top;
+Exec=sh -c 'footclient -a btop -T "Task Manager" btop || foot -a btop -T "Task Manager" btop'
+TryExec=btop
+Icon=utilities-system-monitor
+Terminal=false
+Type=Application
+Categories=System;Monitor;

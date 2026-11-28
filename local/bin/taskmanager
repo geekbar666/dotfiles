@@ -1,0 +1,4 @@
+#!/bin/sh
+# taskmanager -> btop (2026-11-27). In a terminal it runs right there; otherwise it opens a foot window.
+if [ -t 0 ] && [ -t 1 ]; then exec btop "$@"; fi
+exec sh -c 'footclient -a btop -T "Task Manager" btop || foot -a btop -T "Task Manager" btop'

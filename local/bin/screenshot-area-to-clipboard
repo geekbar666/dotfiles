@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! geometry=$(slurp); then
+    exit 0
+fi
+
+grim -g "$geometry" - | wl-copy --type image/png

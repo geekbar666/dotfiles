@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Pause the mpvpaper video wallpaper while the visible workspace has at least one tiled window.
+
+Floating-only or empty workspaces keep the video playing. Listens to Hyprland's event socket and
+talks to mpvpaper through mpv's JSON IPC socket (mpvpaper must run with input-ipc-server=<MPV_SOCK>).
+"""
+import json
+import os
+import socket
+import subprocess
+import time
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+MPV_SOCK = os.path.join(RUNTIME, "mpvpaper.sock")
+# events that can change which windows are tiled on the visible workspace
+EVENTS = {"openwindow", "closewindow", "movewindowv2", "changefloatingmode", "workspacev2",
+          "focusedmonv2", "activespecialv2", "fullscreen", "monitoraddedv2", "monitorremovedv2"}
+
+
+def hyprctl(*args):
+    out = subprocess.run(["hyprctl", "-j", *args], capture_output=True, text=True, timeout=3).stdout
+    return json.loads(out or "null")
+
+
+def has_tiled_window():
+    visible = {m["activeWorkspace"]["id"] for m in hyprctl("monitors") or []}
+    for c in hyprctl("clients") or []:
+        if c.get("mapped") and not c.get("hidden") and not c.get("floating") and c["workspace"]["id"] in visible:
+            return True
+    return False
+
+
+def set_pause(paused):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(MPV_SOCK)
+            s.sendall((json.dumps({"command": ["set_property", "pause", paused]}) + "\n").encode())
+        return True
+    except OSError:
+        return False        # mpvpaper not up yet (or restarting): try again on the next event / tick
+
+
+def main():
+    sig = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+    ev = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ev.connect(os.path.join(RUNTIME, "hypr", sig, ".socket2.sock"))
+    ev.settimeout(1.0)
+    applied = None
+    buf = b""
+    last_check = 0.0
+
+    def check():
+        nonlocal applied, last_check
+        last_check = time.monotonic()
+        want = has_tiled_window()
+        if want != applied and set_pause(want):
+            applied = want
+
+    check()                 # right away, so the state is correct from the start
+    while True:
+        relevant = False
+        try:
+            chunk = ev.recv(4096)
+            if not chunk:
+                return      # Hyprland went away
+            buf += chunk
+            if b"\n" in buf:
+                lines, buf = buf.rsplit(b"\n", 1)
+                relevant = any(l.split(b">>", 1)[0].decode(errors="ignore") in EVENTS for l in lines.split(b"\n"))
+        except socket.timeout:
+            pass
+        if relevant:
+            time.sleep(0.01)    # Hyprland emits the event a hair before its client list reflects it
+            check()
+        elif time.monotonic() - last_check >= 1.0:
+            check()             # safety net: at least once a second, even while unrelated events stream in
+                                # (also catches a late-starting or restarted mpvpaper)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Run Claude Desktop under XWayland: Chromium's native Wayland tablet handling
+# stalls pointer/scroll events after pen input until the cursor leaves and re-enters.
+exec /usr/lib/claude-desktop/claude-desktop --ozone-platform=x11 "$@"

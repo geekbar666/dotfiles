@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+# cal-tui: calendar popup for the lite bar clock, black & white like the other popups (2026-11-27).
+# Shows last, this and next month; today is highlighted. h/l or ←/→ change month, t = today, q/Esc closes.
+import os, sys, curses, calendar, datetime
+
+def main(w):
+    curses.curs_set(0); curses.use_default_colors(); curses.set_escdelay(25)
+    curses.init_pair(1, 244 if curses.COLORS >= 256 else curses.COLOR_WHITE, -1)
+    G = curses.color_pair(1); w.keypad(True); w.timeout(30000)
+    cal = calendar.Calendar(firstweekday=6)   # weeks start on Sunday
+    today = datetime.date.today(); off = 0
+    while True:
+        try:
+            sz = os.get_terminal_size(1)
+            if (sz.lines, sz.columns) != w.getmaxyx(): curses.resizeterm(sz.lines, sz.columns)
+        except Exception: pass
+        today = datetime.date.today()
+        w.erase(); h, W = w.getmaxyx()
+        def put(y, x, s, a=0):
+            if 0 <= y < h and 0 <= x < W:
+                try: w.addstr(y, x, s[:max(0, W - x - (1 if y == h - 1 else 0))], a)
+                except curses.error: pass
+        put(0, 0, "┌" + "─" * (W - 2) + "┐", G)
+        for y in range(1, h - 1): put(y, 0, "│", G); put(y, W - 1, "│", G)
+        put(h - 1, 0, "└" + "─" * (W - 2), G)
+        put(0, 2, " " + today.strftime("%A, %B %-d, %Y") + " ", curses.A_BOLD)
+        hint = " h/l month  t today  q close "
+        put(h - 1, max(2, W - len(hint) - 2), hint, G)
+        base_m = today.month - 1 + off
+        for k in range(3):
+            m0 = base_m - 1 + k
+            y_, m_ = today.year + m0 // 12, m0 % 12 + 1
+            x0 = 3 + k * 22
+            title = datetime.date(y_, m_, 1).strftime("%B %Y")
+            put(2, x0 + (20 - len(title)) // 2, title, curses.A_BOLD if k == 1 else 0)
+            put(3, x0, "Su Mo Tu We Th Fr Sa", G)
+            for r, week in enumerate(cal.monthdayscalendar(y_, m_)):
+                for c, d in enumerate(week):
+                    if not d: continue
+                    is_today = (y_, m_, d) == (today.year, today.month, today.day)
+                    put(4 + r, x0 + c * 3, "%2d" % d, curses.A_REVERSE if is_today else 0)
+        w.refresh()
+        try: ch = w.get_wch()
+        except curses.error: continue
+        if ch in ("q", "\x1b", "\n", " "): return
+        if ch in ("l", curses.KEY_RIGHT, "j", curses.KEY_DOWN): off += 1
+        elif ch in ("h", curses.KEY_LEFT, "k", curses.KEY_UP): off -= 1
+        elif ch == "t": off = 0
+
+if __name__ == "__main__":
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(main)

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Spotify
+Comment=Spotify in the terminal (needs Premium)
+Exec=sh -c 'footclient -a ncspot -T "Spotify" ncspot || foot -a ncspot -T "Spotify" ncspot'
+TryExec=ncspot
+Icon=spotify
+Terminal=false
+Type=Application
+Categories=Audio;Music;Player;

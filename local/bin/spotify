@@ -1,0 +1,4 @@
+#!/bin/sh
+# spotify -> ncspot (2026-11-27). In a terminal it runs right there; otherwise it opens a foot window.
+if [ -t 0 ] && [ -t 1 ]; then exec ncspot "$@"; fi
+exec sh -c 'footclient -a ncspot -T Spotify ncspot || foot -a ncspot -T Spotify ncspot'

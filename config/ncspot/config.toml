@@ -1,0 +1,21 @@
+# ncspot: black & white like foot / yazi (2026-11-27)
+use_nerdfont = true
+[theme]
+background = "default"
+primary = "#e6e6e6"
+secondary = "#808080"
+title = "#ffffff"
+playing = "#ffffff"
+playing_selected = "#000000"
+playing_bg = "default"
+highlight = "#000000"
+highlight_bg = "#e6e6e6"
+highlight_inactive_bg = "#4d4d4d"
+error = "#000000"
+error_bg = "#ffffff"
+statusbar = "#e6e6e6"
+statusbar_progress = "#ffffff"
+statusbar_bg = "default"
+cmdline = "#e6e6e6"
+cmdline_bg = "default"
+search_match = "#ffffff"

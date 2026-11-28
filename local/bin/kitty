@@ -1,0 +1,5 @@
+#!/bin/sh
+# kitty wrapper (2026-11-27): single-instance mode, so new windows reuse the running
+# kitty and open almost instantly (only the first window pays the startup cost).
+# Undo: delete this file.
+exec /usr/bin/kitty --single-instance "$@"

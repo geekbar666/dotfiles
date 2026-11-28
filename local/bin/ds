@@ -1,0 +1,210 @@
+#!/bin/sh
+# ds: desktop shell dispatcher (2026-11-27).
+# Every keybind / autostart in hyprland.lua goes through this.
+# Desktop = waybar + mako + fuzzel + wob + hyprlock/hypridle (MacShell was removed 2026-11-27).
+RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+WOB="$RUN/wob.fifo"
+SHOTS="$HOME/Pictures/Screenshots"
+WALLS="$HOME/Pictures/Wallpapers"
+menu() { fuzzel --dmenu --prompt="$1  " --lines="${2:-8}" --width=28; }
+# black & white terminal popup (foot, floats via the ds-popup window rule); $1 = size hint, rest = command
+popup() {
+    size="$1"; shift
+    # place it under the icon that was clicked: centred on the pointer, just below the bar, kept on screen.
+    # Opened from the keyboard (pointer not on the bar) it is centred on the screen instead. Cell = 9x20 px (foot font).
+    # only one popup at a time: clicking the same icon again closes it, another icon replaces it
+    name="ds:${POPUP_NAME:-$1}"   # POPUP_NAME: own toggle name (menus share menu-tui)
+    open=$(hyprctl clients -j | python3 -c "import json,sys
+for c in json.load(sys.stdin):
+    if c['class'] == 'ds-popup': print(c['address'], c['title'])")
+    if [ -n "$open" ]; then
+        echo "$open" | while read -r addr title; do hyprctl dispatch "hl.dsp.window.close({ window = \"address:$addr\" })" >/dev/null; done
+        echo "$open" | awk '{print $2}' | grep -qx "$name" && return 0
+    fi
+    cols=${size%x*}; rows=${size#*x}; pw=$((cols * 9)); ph=$((rows * 20))
+    set -- "$@"
+    pos=${DS_CURSOR:-$(hyprctl cursorpos 2>/dev/null | tr -d ' ')}   # DS_CURSOR="x,y" overrides (testing)
+    cx=${pos%,*}; cy=${pos#*,}
+    mon=$(hyprctl monitors -j | python3 -c "import json,sys; m=[m for m in json.load(sys.stdin) if m['focused']][0]; print(m['x'], m['y'], m['width'], m['height'])")
+    set -- $mon "$@"; mx=$1; my=$2; mw=$3; mh=$4; shift 4
+    bar=$(hyprctl layers -j | python3 -c "import json,sys
+d=json.load(sys.stdin); print(max([l['h'] for v in d.values() for ls in v['levels'].values() for l in ls if l['namespace']=='waybar'] or [0]))")
+    if [ -n "$cx" ] && [ "$cy" -le $((my + bar)) ] 2>/dev/null; then
+        x=$((cx - pw / 2)); y=$((my + bar + ${POPUP_GAP:-0}))   # centred on the click, flush under the bar
+    else
+        x=$((mx + (mw - pw) / 2)); y=$((my + (mh - ph) / 2))
+    fi
+    # not enough room to centre: flush against the screen edge
+    [ "$x" -lt "$mx" ] && x=$mx
+    [ $((x + pw)) -gt $((mx + mw)) ] && x=$((mx + mw - pw))
+    hyprctl eval "hl.window_rule({ name = \"ds-popup-pos\", match = { class = \"^ds-popup\$\" }, float = true, move = \"$x $y\" })" >/dev/null
+    setsid ds-popup-watch "$name" >/dev/null 2>&1 &   # closes it when you click another window
+    footclient -a ds-popup -T "$name" -o locked-title=yes -W "$size" -o pad=0x0 "$@" 2>/dev/null || foot -a ds-popup -T "$name" -o locked-title=yes -W "$size" -o pad=0x0 "$@"
+}
+# dropdown menu under the click (menu-tui): dropdown NAME "Label|Shortcut" ... ; sets $c to the chosen label.
+# Clicking elsewhere / Esc chooses nothing (returns 1).
+dropdown() {
+    dname="$1"; shift
+    out=$(mktemp "$RUN/ds-menu.XXXXXX")
+    w=$(printf '%s\n' "$@" | awk -F'|' '{ n = length($1) + length($2) + 6; if (n > m) m = n } END { print (m < 22 ? 22 : m) }')
+    h=$(( $# + 2 ))
+    POPUP_NAME="menu-$dname" popup "${w}x${h}" menu-tui "$out" "$@"
+    c=$(cat "$out" 2>/dev/null); rm -f "$out"
+    [ -n "$c" ]
+}
+# nmtui in black & white (newt colours)
+export NEWT_COLORS='root=white,default;border=gray,default;window=white,default;shadow=black,default;title=white,default;button=black,lightgray;actbutton=black,white;compactbutton=white,default;checkbox=white,default;actcheckbox=white,default;entry=white,default;disentry=gray,default;label=white,default;listbox=white,default;actlistbox=white,default;sellistbox=white,default;actsellistbox=black,white;textbox=white,default;acttextbox=white,default;emptyscale=gray,default;fullscale=white,gray;helpline=gray,default;roottext=gray,default'
+
+wob_send() {   # $1 = 0..100 (values over 100 are clamped by wob's max)
+    [ -p "$WOB" ] && printf '%s\n' "$1" > "$WOB" &
+}
+vol_pct() { wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{ if ($3 == "[MUTED]") print 0; else printf "%d\n", $2 * 100 }'; }
+
+start_lite() {
+    pkill -x waybar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob
+    setsid waybar >/dev/null 2>&1 &
+    setsid mako >/dev/null 2>&1 &
+    rm -f "$WOB"; mkfifo "$WOB"
+    setsid sh -c "tail -f '$WOB' | wob" >/dev/null 2>&1 &
+    pgrep -x hypridle >/dev/null || setsid hypridle >/dev/null 2>&1 &
+    system-prefs --apply >/dev/null 2>&1 &   # keyboard/mouse + night light from ~/.config/lite/prefs.json
+    pgrep -f "wl-paste --type text --watch cliphist" >/dev/null || setsid wl-paste --type text --watch cliphist store >/dev/null 2>&1 &
+    pgrep -f "wl-paste --type image --watch cliphist" >/dev/null || setsid wl-paste --type image --watch cliphist store >/dev/null 2>&1 &
+    # wallpaper: awww keeps the last picture
+    ( awww query >/dev/null 2>&1 || setsid awww-daemon >/dev/null 2>&1 &
+      for i in 1 2 3 4 5 6 7 8 9 10; do awww query >/dev/null 2>&1 && break; sleep 0.3; done
+      awww restore >/dev/null 2>&1 ) &
+}
+stop_lite() {
+    pkill -x waybar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob; pkill -x hypridle
+}
+
+case "$1" in
+start)          # Hyprland autostart (after the login lock)
+    start_lite ;;
+login-lock)     # lock right away at login (autologin + lock screen = login screen)
+    hyprlock ;;
+lock)
+    pgrep -x hyprlock >/dev/null || hyprlock & ;;
+launcher)
+    fuzzel ;;
+run)
+    popup 60x11 run-tui ;;
+clipboard)
+    sel=$(cliphist list | fuzzel --dmenu --prompt="clipboard  " --width=60) && printf '%s' "$sel" | cliphist decode | wl-copy ;;
+emoji)
+    notify-send "Emoji" "No emoji picker (use the keyboard's emoji input or copy from the web)." ;;
+bar-toggle)
+    pkill -USR1 -x waybar ;;
+switcher)
+    hyprctl dispatch 'hl.dsp.window.cycle_next()' >/dev/null && hyprctl dispatch 'hl.dsp.window.bring_to_top()' >/dev/null ;;
+wallpapers)
+    pick=$(ls "$WALLS" | grep -iE '\.(png|jpe?g|webp|gif)$' | menu wallpaper 10) && awww img "$WALLS/$pick" --transition-type fade --transition-duration 0.7 ;;
+screenshot)     # region
+    mkdir -p "$SHOTS"; f="$SHOTS/Screenshot-$(date +%Y-%m-%d_%H-%M-%S).png"
+    g=$(slurp) || exit 0
+    grim -g "$g" "$f" && wl-copy < "$f" && notify-send -i "$f" "Screenshot" "Saved and copied" ;;
+osd)            # $2 = volume | mic | brightness
+    case "$2" in
+        volume) wob_send "$(vol_pct)" ;;
+        brightness) wob_send "$(brightnessctl -m | awk -F, '{gsub("%","",$4); print $4}')" ;;
+        mic) if wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | grep -q MUTED; then notify-send -t 1200 "Microphone off"; else notify-send -t 1200 "Microphone on"; fi ;;
+    esac ;;
+msg)            # $2 = text
+    notify-send -t 1500 "$2" ;;
+power)          # power menu (lite)
+    dropdown power "Lock|Super+L" "Sleep|" - "Log Out|" "Restart|" "Shut Down|" || exit 0
+    case "$c" in
+        Lock) "$0" lock ;; Sleep) systemctl suspend ;; "Log Out") hyprctl dispatch 'hl.dsp.exit()' ;;
+        Restart) systemctl reboot ;; "Shut Down") systemctl poweroff ;;
+    esac ;;
+settings)       # System Preferences
+    "$0" prefs ;;
+wifi)       popup 52x22 wifi-tui ;;   # nmtui is still there for advanced setup
+bluetooth)  popup 52x22 bt-tui ;;
+sound)      popup 52x14 sound-tui ;;
+prefs)      popup 104x28 system-prefs "$2" ;;
+about)      # About This Computer: fastfetch with its normal colours
+    popup 92x20 sh -c 'clear; fastfetch --structure "Title:Separator:OS:Host:Kernel:Uptime:Packages:WM:CPU:GPU:Memory:Swap:Disk:LocalIp:Battery:Break:Colors"; printf "\n  press any key"; stty -echo -icanon; dd bs=1 count=1 >/dev/null 2>&1' ;;
+calendar)   popup 70x12 cal-tui ;;
+power-mode)
+    now=$(powerprofilesctl get)
+    dropdown power-mode "power-saver|$([ "$now" = power-saver ] && echo ●)" "balanced|$([ "$now" = balanced ] && echo ●)" "performance|$([ "$now" = performance ] && echo ●)" || exit 0
+    powerprofilesctl set "$c" && notify-send -t 1500 "Power mode: $c" ;;
+appmenu)        # macOS-style menus on the bar: ds appmenu app|file|edit|view|window|help (opens under the click)
+    export DS_CURSOR="${DS_CURSOR:-$(hyprctl cursorpos 2>/dev/null | tr -d ' ')}"   # popups chosen from the menu open under the same label
+    cls=$(hyprctl activewindow -j | python3 -c "import json,sys; print(json.load(sys.stdin).get('class') or '')")
+    # keys go to the app after the menu closes (ydotool, Linux key codes)
+    keys() { sleep 0.3; ydotool key "$@" >/dev/null 2>&1; }
+    CTRL=29; SHIFT=42
+    ctrl() { keys $CTRL:1 "$1":1 "$1":0 $CTRL:0; }
+    ctrlshift() { keys $CTRL:1 $SHIFT:1 "$1":1 "$1":0 $SHIFT:0 $CTRL:0; }
+    case "$cls" in foot|footclient|kitty|yazi|ds-popup) term=1 ;; *) term=0 ;; esac
+    win() { hyprctl dispatch "$1" >/dev/null; }
+    case "$2" in
+    app)
+        dropdown app "About This Computer|" - "Quit|Super+C" "Force Quit|" || exit 0
+        case "$c" in
+            About*) "$0" about ;;
+            Quit*) win 'hl.dsp.window.close()' ;;
+            Force*) win 'hl.dsp.window.kill()' ;;
+        esac ;;
+    file)
+        dropdown file "New Window|Ctrl+N" "New Tab|Ctrl+T" "Open…|Ctrl+O" "Save|Ctrl+S" "Print…|Ctrl+P" - "Close Tab|Ctrl+W" "Close Window|Super+C" - "New Terminal|Super+Q" "New Files Window|Super+T" || exit 0
+        case "$c" in
+            "New Window"*) if [ $term = 1 ]; then ctrlshift 49; else ctrl 49; fi ;;
+            "New Tab"*) ctrl 20 ;;
+            Open*) ctrl 24 ;;
+            Save*) ctrl 31 ;;
+            Print*) ctrl 25 ;;
+            "Close Tab"*) ctrl 17 ;;
+            "Close Window"*) win 'hl.dsp.window.close()' ;;
+            "New Terminal"*) setsid sh -c 'footclient -N || foot' >/dev/null 2>&1 & ;;
+            "New Files"*) setsid sh -c 'footclient -a yazi yazi || foot -a yazi yazi' >/dev/null 2>&1 & ;;
+        esac ;;
+    edit)
+        if [ $term = 1 ]; then cp="Ctrl+Shift+C"; pa="Ctrl+Shift+V"; else cp="Ctrl+C"; pa="Ctrl+V"; fi
+        dropdown edit "Undo|Ctrl+Z" "Redo|Ctrl+Shift+Z" - "Cut|Ctrl+X" "Copy|$cp" "Paste|$pa" "Select All|Ctrl+A" - "Find…|Ctrl+F" "Clipboard History|Super+Shift+V" || exit 0
+        case "$c" in
+            Undo*) ctrl 44 ;;
+            Redo*) ctrlshift 44 ;;
+            Cut*) ctrl 45 ;;
+            Copy*) if [ $term = 1 ]; then ctrlshift 46; else ctrl 46; fi ;;
+            Paste*) if [ $term = 1 ]; then ctrlshift 47; else ctrl 47; fi ;;
+            "Select All"*) ctrl 30 ;;
+            Find*) if [ $term = 1 ]; then ctrlshift 33; else ctrl 33; fi ;;
+            Clipboard*) "$0" clipboard ;;
+            Emoji*) "$0" emoji ;;
+        esac ;;
+    view)
+        dropdown view "Zoom In|Ctrl++" "Zoom Out|Ctrl+-" "Actual Size|Ctrl+0" - "Reload|Ctrl+R" "Enter Full Screen|Super+F" "Hide Menu Bar|Super+Space" || exit 0
+        case "$c" in
+            "Zoom In"*) ctrl 13 ;;
+            "Zoom Out"*) ctrl 12 ;;
+            Actual*) ctrl 11 ;;
+            Reload*) ctrl 19 ;;
+            *"Full Screen"*) win 'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" })' ;;
+            Hide*) "$0" bar-toggle ;;
+        esac ;;
+    window)
+        dropdown window "Float / Tile|Super+V" "Full Screen|Super+F" "Pin on All Desktops|" "Centre|" - "Move to Desktop 1|Super+Shift+1" "Move to Desktop 2|Super+Shift+2" "Move to Desktop 3|Super+Shift+3" "Move to Desktop 4|Super+Shift+4" - "Cycle Windows|Alt+Tab" "Close|Super+C" || exit 0
+        case "$c" in
+            Float*) win 'hl.dsp.window.float({ action = "toggle" })' ;;
+            "Full Screen"*) win 'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" })' ;;
+            Pin*) win 'hl.dsp.window.pin()' ;;
+            Centre*) win 'hl.dsp.window.center()' ;;
+            "Move to Desktop "*) n=$(echo "$c" | awk '{print $4}'); win "hl.dsp.window.move({ workspace = $n })" ;;
+            Cycle*) "$0" switcher ;;
+            Close*) win 'hl.dsp.window.close()' ;;
+        esac ;;
+    help)
+        dropdown help "Keyboard Shortcuts|" "About This Computer|" || exit 0
+        case "$c" in
+            About*) "$0" about ;;
+            Keyboard*) popup 50x20 sh -c 'clear; cat "$HOME/.config/lite/shortcuts.txt"; stty -echo -icanon; dd bs=1 count=1 >/dev/null 2>&1' ;;
+        esac ;;
+    esac ;;
+*)
+    echo "usage: ds start|login-lock|lock|launcher|run|clipboard|emoji|bar-toggle|switcher|wallpapers|screenshot|osd <volume|mic|brightness>|msg <text>|power|settings|wifi|bluetooth|sound|calendar|power-mode|prefs [section]|about|appmenu <app|file|edit|view|window|help>"
+    exit 1 ;;
+esac

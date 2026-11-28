@@ -1,0 +1,10 @@
+# Debian 13 packages:  sudo apt install $(grep -v '^#' packages.txt)
+hyprland hyprlock hypridle xdg-desktop-portal-hyprland
+waybar mako-notifier fuzzel wob
+foot kitty fish starship eza
+cliphist wl-clipboard grim slurp brightnessctl ydotool libnotify-bin
+network-manager-gnome bluez power-profiles-daemon xdg-dbus-proxy
+wireplumber playerctl fastfetch btop
+fonts-jetbrains-mono fonts-font-awesome
+# Not in Debian (install by hand into ~/.local/bin): awww (wallpaper daemon), yazi + ya, ncspot, Helium browser,
+# a Nerd Font (JetBrainsMono Nerd Font) for the bar icons

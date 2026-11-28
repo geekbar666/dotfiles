@@ -1,0 +1,24 @@
+#!/bin/sh
+# Starts nm-applet only after the login lock (hyprlock) has been unlocked (2026-11-27).
+# Why: nm-applet asks the keyring for saved Wi-Fi passwords right away; before
+# unlock that pops up a "login keyring is locked" password prompt. After unlock the
+# keyring is already open (pam_gnome_keyring in /etc/pam.d/hyprlock), so no prompt.
+# Undo: in ~/.config/hypr/hyprland.lua change the exec back to "nm-applet", delete this file.
+i=0   # give hyprlock up to 10 s to appear
+# the login lock is hyprlock
+locked() { pgrep -u "$(id -u)" -x hyprlock >/dev/null; }
+while [ "$i" -lt 50 ] && ! locked; do i=$((i + 1)); sleep 0.2; done
+while locked; do sleep 0.5; done
+sleep 1
+# Hide nm-applet's tray icon (duplicate of the bar's own Wi-Fi icon), keep it as the secrets agent
+# (2026-11-27): run it behind a filtered session-bus proxy that can't see the tray watcher
+# (org.kde.StatusNotifierWatcher), so it never registers a tray icon. Keyring + notifications still pass.
+# Undo: restore nm-applet-after-unlock.bak-tray.
+sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/nm-applet-bus"
+rm -f "$sock"
+xdg-dbus-proxy "$DBUS_SESSION_BUS_ADDRESS" "$sock" --filter \
+  --own=org.freedesktop.network-manager-applet \
+  --talk=org.freedesktop.secrets --talk=org.gnome.keyring --talk=org.freedesktop.Notifications \
+  --talk=org.freedesktop.portal.Desktop --talk=org.a11y.Bus &
+i=0; while [ "$i" -lt 50 ] && [ ! -S "$sock" ]; do i=$((i + 1)); sleep 0.1; done
+DBUS_SESSION_BUS_ADDRESS="unix:path=$sock" exec nm-applet

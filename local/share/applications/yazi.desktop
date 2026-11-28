@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Yazi
+Comment=Fast terminal file manager
+Exec=sh -c 'footclient -a yazi yazi "$@" || foot -a yazi yazi "$@"' sh %f
+Icon=system-file-manager
+Terminal=false
+Type=Application
+MimeType=inode/directory;
+Categories=System;FileTools;FileManager;

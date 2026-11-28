@@ -1,0 +1,98 @@
+// Lite desktop bar (2026-11-27). Black & white, same font as foot. Part of `ds` (lite mode).
+// Left: logo (System Preferences) · app name · File Edit View Window Help (fuzzel menus under the click)
+{
+    "layer": "top",
+    "position": "top",
+    "height": 26,
+    "spacing": 0,
+    "modules-left": ["custom/logo", "hyprland/window", "custom/m-file", "custom/m-edit", "custom/m-view", "custom/m-window", "custom/m-help"],
+    "modules-center": [],
+    "modules-right": ["tray", "network", "bluetooth", "pulseaudio", "battery", "clock"],
+
+    "custom/logo": {
+        "format": "",
+        "tooltip": false,
+        "on-click": "ds prefs",
+        "on-click-right": "ds power"
+    },
+    "hyprland/window": {
+        "format": "{class}",
+        "separate-outputs": true,
+        "icon": false,
+        "on-click": "ds appmenu app",
+        "rewrite": {
+            "foot": "Terminal",
+            "footclient": "Terminal",
+            "kitty": "Terminal",
+            "yazi": "Files",
+            "ds-popup": "System",
+            "macshell-settings": "Settings",
+            "helium": "Helium",
+            "net.imput.helium": "Helium",
+            "google-chrome": "Chrome",
+            "firefox-esr": "Firefox",
+            "org.kde.dolphin": "Dolphin",
+            "obsidian": "Obsidian",
+            "md.obsidian.Obsidian": "Obsidian",
+            "code": "Code",
+            "vesktop": "Discord",
+            "steam": "Steam",
+            "org.telegram.desktop": "Telegram",
+            "libreoffice-(.*)": "LibreOffice",
+            "(.*)": "$1"
+        }
+    },
+    "custom/m-file":   { "format": "File",   "tooltip": false, "on-click": "ds appmenu file" },
+    "custom/m-edit":   { "format": "Edit",   "tooltip": false, "on-click": "ds appmenu edit" },
+    "custom/m-view":   { "format": "View",   "tooltip": false, "on-click": "ds appmenu view" },
+    "custom/m-window": { "format": "Window", "tooltip": false, "on-click": "ds appmenu window" },
+    "custom/m-help":   { "format": "Help",   "tooltip": false, "on-click": "ds appmenu help" },
+
+    "tray": { "icon-size": 15, "spacing": 8 },
+
+    "network": {
+        "format-wifi": "󰖩",
+        "format-ethernet": "󰈀",
+        "format-disconnected": "󰖪",
+        "format-disabled": "󰖪",
+        "tooltip-format-wifi": "{essid}  {signalStrength}%\n{ipaddr}",
+        "tooltip-format-disconnected": "Not connected",
+        "on-click": "ds wifi",
+        "on-click-right": "toggle-wifi"
+    },
+    "bluetooth": {
+        "format": "󰂯",
+        "format-off": "󰂲",
+        "format-disabled": "󰂲",
+        "format-connected": "󰂱",
+        "tooltip-format-connected": "{device_enumerate}",
+        "tooltip-format-enumerate-connected": "{device_alias}",
+        "on-click": "ds bluetooth"
+    },
+    "pulseaudio": {
+        "format": "{icon}",
+        "format-muted": "󰝟",
+        "format-icons": { "default": ["󰕿", "󰖀", "󰕾"] },
+        "scroll-step": 5,
+        "max-volume": 150,
+        "on-click": "ds sound",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+    },
+    // battery: the icon fills up with the charge (empty, ¼, ½, ¾, full); a bolt sits beside it while charging
+    "battery": {
+        "states": { "warning": 20, "critical": 10 },
+        "format": "{icon}",
+        "format-charging": "{icon} ",
+        "format-plugged": "{icon} ",
+        "format-full": "{icon}",
+        "format-icons": ["", "", "", "", ""],
+        "tooltip-format": "{capacity}%  ·  {timeTo}",
+        "on-click": "ds power-mode"
+    },
+    "clock": {
+        "format": "{:%a %d %b  %I:%M %p}",
+        "tooltip-format": "<tt>{calendar}</tt>",
+        "calendar": { "mode": "month", "format": { "today": "<b><u>{}</u></b>" } },
+        "on-click": "ds calendar"
+    }
+}

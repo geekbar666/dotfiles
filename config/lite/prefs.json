@@ -1,0 +1,19 @@
+{
+  "kbRepeatRate": 35,
+  "kbRepeatDelay": 250,
+  "mouseSens": 0.0,
+  "mouseNatural": false,
+  "tpNatural": false,
+  "tpTap": true,
+  "tpDwt": false,
+  "tpScroll": 1.0,
+  "nightOn": false,
+  "nightTemp": 4000,
+  "clock24h": false,
+  "showDate": true,
+  "showSeconds": false,
+  "batteryPct": false,
+  "lockMin": 10,
+  "screenOffMin": 11,
+  "barFont": 13
+}

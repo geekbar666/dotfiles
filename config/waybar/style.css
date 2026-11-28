@@ -1,0 +1,53 @@
+/* Lite desktop bar: black & white like foot / yazi (2026-11-27) */
+* {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 13px;          /* matches foot's 11 pt text (fractional sizes render thin here) */
+    font-style: normal;       /* never italic */
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+}
+window#waybar {
+    font-weight: 500;   /* GTK draws a touch lighter than foot; Medium matches it */
+    background: rgba(0, 0, 0, 0.72);   /* Hyprland blurs what is behind (layer rule "waybar") */
+    color: #e6e6e6;
+    border-bottom: 1px solid #262626;
+}
+tooltip { background: #000000; border: 1px solid #4d4d4d; }
+tooltip label { color: #e6e6e6; }
+
+#custom-logo { padding: 0 12px 0 12px; }
+#workspaces button { padding: 0 8px; color: #808080; background: transparent; }
+#workspaces button.active { color: #000000; background: #e6e6e6; }
+#workspaces button.empty { color: #4d4d4d; }
+#workspaces button:hover { background: #1a1a1a; color: #ffffff; box-shadow: none; }
+#window { padding: 0 10px 0 4px; }
+window#waybar.empty #window { background: transparent; }
+
+#tray, #network, #bluetooth, #pulseaudio, #backlight, #power-profiles-daemon, #battery, #clock {
+    padding: 0 9px;
+    color: #e6e6e6;
+}
+#clock { padding-right: 12px; }
+#network.disconnected, #bluetooth.off, #bluetooth.disabled, #pulseaudio.muted { color: #4d4d4d; }
+
+#battery.warning:not(.charging) { color: #000000; background: #e6e6e6; }
+#battery.critical:not(.charging) { color: #000000; background: #ffffff; }
+#tray > .needs-attention { background: #e6e6e6; }
+
+/* app menus (File Edit View Window Help), like the macOS menu bar */
+#custom-m-file, #custom-m-edit, #custom-m-view, #custom-m-window, #custom-m-help {
+    padding: 0 8px;
+    color: #e6e6e6;
+}
+#custom-m-file:hover, #custom-m-edit:hover, #custom-m-view:hover, #custom-m-window:hover, #custom-m-help:hover,
+#window:hover, #custom-logo:hover { background: #1a1a1a; }
+
+
+/* one style for everything on the bar: foot's text colour, same weight, never bold or italic */
+#custom-logo, #window, #custom-m-file, #custom-m-edit, #custom-m-view, #custom-m-window, #custom-m-help,
+#network, #bluetooth, #pulseaudio, #battery, #clock {
+    color: #e6e6e6;
+    font-weight: 500;
+    font-style: normal;
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Helium launcher: native Wayland + hardware video decode (Intel VA-API)
+exec "$HOME/.local/opt/helium/helium-wrapper" \
+  --ozone-platform=wayland \
+  --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks \
+  "$@"
