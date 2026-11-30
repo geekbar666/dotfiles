@@ -66,6 +66,9 @@ hl.config({
     },
 })
 
+-- No zoom-in animation when the screen comes up at login (2026-11-30). Undo: delete this line
+hl.animation({ leaf = "monitorAdded", enabled = false })
+
 hl.bind(mainMod .. " + Q", hl.dsp.exec_cmd(terminal))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("helium --new-window"))  -- Helium browser
 hl.bind(mainMod .. " + T",      hl.dsp.exec_cmd("sh -c 'footclient -a yazi yazi || foot -a yazi yazi'"))   -- yazi file manager (remove line to undo)
