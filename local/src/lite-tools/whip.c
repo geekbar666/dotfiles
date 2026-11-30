@@ -27,11 +27,11 @@
 #define GRAVITY 1.0           /* px/frame^2 (was 0.55; heavier, 2026-11-30: flicks still crack, drags still not) */
 #define ITERATIONS 4          /* constraint passes per substep */
 #define SUBSTEPS 4
-#define TIP_MASS 0.3          /* relative to the handle end */
-#define DRAG_FAST 0.98        /* speed kept per frame when moving fast ... */
-#define DRAG_SLOW 0.85        /* ... and when slow */
+#define TIP_MASS 0.6          /* relative to the handle end (was 0.3: too light, it looped over the hand) */
+#define DRAG_FAST 0.94        /* speed kept per frame when moving fast ... (was 0.98: flicks looped over the top) */
+#define DRAG_SLOW 0.80        /* ... and when slow (was 0.85) */
 #define DRAG_VREF 8.0         /* px/frame where "fast" starts */
-#define CRACK_VEL 45.0        /* tip px/frame: a flick reaches ~77, a quick swing ~31, a drag ~24 */
+#define CRACK_VEL 28.0        /* tip px/frame: a flick reaches ~37, a quick swing ~17, a drag ~8 */
 #define CRACK_FRAMES 10
 #define TYPE_GAP_MS 3000
 static const char *MESSAGES[] = {
@@ -70,6 +70,11 @@ typedef struct Win Win;
 static Win *target_at(double x, double y);
 static double inv_mass[NUM_NODES];
 static void physics(void) {
+    if (getenv("WHIP_DEBUG")) {   /* physics steps per second, to stderr */
+        static long long t0; static int n; n++;
+        if (!t0) t0 = now_ms();
+        if (now_ms() - t0 >= 1000) { fprintf(stderr, "physics steps/s: %d\n", n); n = 0; t0 = now_ms(); }
+    }
     if (inv_mass[1] == 0) for (int i = 1; i < NUM_NODES; i++) inv_mass[i] = 1.0 / (1.0 - (1.0 - TIP_MASS) * i / (NUM_NODES - 1));
     Node *t = &nodes[NUM_NODES - 1];
     double tx0 = t->x, ty0 = t->y;   /* tip at the start of the frame: crack speed is per frame */
