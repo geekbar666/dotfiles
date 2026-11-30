@@ -11,7 +11,7 @@ window#waybar {
     font-weight: 500;   /* GTK draws a touch lighter than foot; Medium matches it */
     background: #000000;   /* solid black, blur off 2026-11-29 */
     color: #e6e6e6;
-    border-bottom: 1px solid #262626;
+    border-bottom: none;   /* no line under the bar, blends into the black desktop (2026-11-29; was 1px solid #262626) */
 }
 tooltip { background: #000000; border: 1px solid #4d4d4d; }
 tooltip label { color: #e6e6e6; }

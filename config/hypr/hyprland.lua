@@ -27,7 +27,7 @@ hl.config({
     general = {
         gaps_in     = 0,
         gaps_out    = 0,
-        border_size = 1,
+        border_size = 0,   -- no window borders (2026-11-29; was 1, colour rgb(303030))
         col = {
             active_border   = "rgb(303030)",
             inactive_border = "rgb(303030)",
