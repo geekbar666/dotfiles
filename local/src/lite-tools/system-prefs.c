@@ -503,7 +503,7 @@ static int wall_preview(Item *it, int x, int wd, int top, int hgt) {
  * (lite-theme color ROLE HEX), Esc/Backspace cancel. Mouse: click or drag in the square / hue bar.
  * Drawn through lt.h's overlay (lt_ov), which can hold its own cursor moves and truecolour. */
 static struct { int on, sid; const char *role, *label; double h, s, v; unsigned old; int hex; char hb[8]; int hn;
-                int sx, sy, sw, sh, hx, hy, hw; } pk;
+                int sx, sy, sw, sh, hx, hy, hw, gx, gy, gw; } pk;
 static Str pk_ov;
 static unsigned th_hex(const char *role) {   /* a colour of the active theme */
     char p[1100]; snapf(p, sizeof p, "%s/.config/lite/theme.conf", HOME_);
@@ -546,7 +546,7 @@ static void picker_draw(int x, int wd, int top, int hgt) {
     if (pk.hex) snapf(l, sizeof l, "#%s_", pk.hb); else snapf(l, sizeof l, "#%06x", nw);
     putn(y, x + wd - 1 - (int)strlen(l), l, pk.hex ? A_REV : A_BOLD, (int)strlen(l));
     y += 2;
-    int fw = wd - 2, fh = hgt - 13 < 12 ? (hgt - 13 < 4 ? 4 : hgt - 13) : 12;
+    int fw = wd - 2, fh = hgt - 15 < 12 ? (hgt - 15 < 4 ? 4 : hgt - 15) : 12;
     pk.sx = x + 1; pk.sy = y; pk.sw = fw; pk.sh = fh;
     pk_ov.n = 0; if (!pk_ov.s) { pk_ov.s = xmalloc(64); pk_ov.cap = 64; } pk_ov.s[0] = 0;
     /* shade square: saturation 0..1 left→right, brightness 1..0 top→bottom; marker at the current shade */
@@ -566,6 +566,12 @@ static void picker_draw(int x, int wd, int top, int hgt) {
     sprintf_(&pk_ov, "\033[%d;%dH", y + 1, pk.hx + 1);
     for (int c = 0; c < fw; c++) { unsigned a = hsv_rgb(fw > 1 ? 360.0 * c / (fw - 1) : 0, 1, 1); ov_fgbg(&pk_ov, a, a); sputs(&pk_ov, " "); }
     int hc = (int)(pk.h / 360 * (fw - 1) + .5); putn(y + 1, x + 1 + hc, "▲", 0, 1);
+    y += 2;
+    /* grey strip (2026-11-30): pure white → pure black in 11 steps, one click (w = white) */
+    pk.gx = x + 1; pk.gy = y; pk.gw = fw;
+    sprintf_(&pk_ov, "\033[%d;%dH", y + 1, pk.gx + 1);
+    for (int c = 0; c < fw; c++) { int st = fw > 1 ? c * 11 / fw : 0; unsigned v = (unsigned)((10 - st) * 255 / 10.0 + .5), a = v << 16 | v << 8 | v; ov_fgbg(&pk_ov, a, a); sputs(&pk_ov, " "); }
+    if (pk.s < .001) { int st = (int)((1 - pk.v) * 10 + .5); if (fabs(pk.v - (10 - st) / 10.0) < .002) { int c0 = (st * fw + 10) / 11; putn(y + 1, x + 1 + c0, "▲", 0, 1); } }
     y += 3;
     /* swatches: old | new, then a sample line with the new colour in place */
     putn(y, x + 1, "old", A_GREY, 3); putn(y, x + 1 + fw / 2, "new", A_GREY, 3);
@@ -584,7 +590,7 @@ static void picker_draw(int x, int wd, int top, int hgt) {
     y += 2;
     putn(y++, x + 1, "←↑↓→ shade (HJKL fine)", A_GREY, wd - 1);
     putn(y++, x + 1, "[ ] hue (hold = faster)  { } jump", A_GREY, wd - 1);
-    putn(y++, x + 1, "# type hex   mouse: click / drag", A_GREY, wd - 1);
+    putn(y++, x + 1, "type hex (ffffff)   w white   mouse", A_GREY, wd - 1);
     putn(y++, x + 1, "Enter apply   Esc cancel", A_GREY, wd - 1);
     lt_ov = pk_ov.s; lt_ov_y = 0; lt_ov_x = 0;   /* the overlay carries its own positions */
 }
@@ -599,10 +605,13 @@ static void picker_apply(void) {
 static void picker_key(int k) {
     double cs = pk.sw > 1 ? 1.0 / (pk.sw - 1) : .05, cv = pk.sh > 0 ? 1.0 / (2 * pk.sh - 1) : .05;
     if (pk.hex) {   /* typing a hex code */
-        if (isxdigit(k) && pk.hn < 6) { pk.hb[pk.hn++] = (char)tolower(k); pk.hb[pk.hn] = 0; }
+        if (k < 128 && isxdigit(k) && pk.hn < 6) { pk.hb[pk.hn++] = (char)tolower(k); pk.hb[pk.hn] = 0; }
         else if (k == K_BS && pk.hn) pk.hb[--pk.hn] = 0;
-        else if (k == K_ESC) pk.hex = 0;
-        else if (k == K_ENTER && pk.hn == 6) { rgb_hsv((unsigned)strtoul(pk.hb, NULL, 16), &pk.h, &pk.s, &pk.v); pk.hex = 0; }
+        else if (k == K_ESC) { pk.hex = 0; return; }
+        else if (k == K_ENTER && (pk.hn == 6 || pk.hn == 3)) {   /* Enter applies straight away; fff = ffffff */
+            if (pk.hn == 3) { char e[7] = { pk.hb[0], pk.hb[0], pk.hb[1], pk.hb[1], pk.hb[2], pk.hb[2], 0 }; memcpy(pk.hb, e, 7); pk.hn = 6; }
+            rgb_hsv((unsigned)strtoul(pk.hb, NULL, 16), &pk.h, &pk.s, &pk.v); pk.hex = 0; picker_apply(); return; }
+        if (pk.hn == 6) rgb_hsv((unsigned)strtoul(pk.hb, NULL, 16), &pk.h, &pk.s, &pk.v);   /* live preview */
         return;
     }
     if (k == K_MOUSE) {
@@ -610,9 +619,11 @@ static void picker_key(int k) {
         if (m_y >= pk.sy && m_y < pk.sy + pk.sh && m_x >= pk.sx && m_x < pk.sx + pk.sw) {
             pk.s = pk.sw > 1 ? (double)(m_x - pk.sx) / (pk.sw - 1) : 0;
             pk.v = 1 - (double)(m_y - pk.sy) / (pk.sh > 1 ? pk.sh - 1 : 1);
-        } else if (m_y == pk.hy && m_x >= pk.hx && m_x < pk.hx + pk.hw) pk.h = pk.hw > 1 ? 360.0 * (m_x - pk.hx) / (pk.hw - 1) : 0;
+        } else if (m_y == pk.gy && m_x >= pk.gx && m_x < pk.gx + pk.gw) { int st = pk.gw > 1 ? (m_x - pk.gx) * 11 / pk.gw : 0; pk.s = 0; pk.v = (10 - st) / 10.0; }
+        else if (m_y == pk.hy && m_x >= pk.hx && m_x < pk.hx + pk.hw) pk.h = pk.hw > 1 ? 360.0 * (m_x - pk.hx) / (pk.hw - 1) : 0;
         return;
     }
+    if (k < 128 && isxdigit(k)) { pk.hex = 1; pk.hb[0] = (char)tolower(k); pk.hb[1] = 0; pk.hn = 1; return; }   /* just start typing a hex */
     switch (k) {
     case K_LEFT: case 'h': pk.s -= cs; break;   case K_RIGHT: case 'l': pk.s += cs; break;
     case K_UP: case 'k': pk.v += cv; break;     case K_DOWN: case 'j': pk.v -= cv; break;
@@ -623,6 +634,7 @@ static void picker_key(int k) {
         pk.h += k == ']' ? step : -step; break; }
     case '{': pk.h -= 30; break; case '}': pk.h += 30; break;
     case '#': pk.hex = 1; pk.hn = 0; pk.hb[0] = 0; break;
+    case 'w': pk.s = 0; pk.v = 1; break;
     case K_ENTER: picker_apply(); return;
     case K_ESC: case K_BS: picker_close(); return;
     }
