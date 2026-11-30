@@ -42,7 +42,7 @@ def glyph_bank(cw, ch):
     return bank
 
 
-def convert(src, dst, size=(1920, 1080), cell=(6, 12), align="right", fit="fill", focus=0.5, gamma=1.0, saturation=1.2, brighten=1.15, floor=0.12, invert=False, trim=0.0):
+def convert(src, dst, size=(1920, 1080), cell=(6, 12), align="right", fit="fill", focus=0.5, gamma=1.0, saturation=1.2, brighten=1.15, floor=0.12, invert=False, trim=0.0, match=False, match_ink=False, fit_pct=99.0):
     W, H = size
     cw, ch = cell
     G = glyph_bank(cw, ch)
@@ -80,6 +80,13 @@ def convert(src, dst, size=(1920, 1080), cell=(6, 12), align="right", fit="fill"
     # black, which plain luminance (blue counts 7%) would turn into near-empty cells
     L = 0.75 * cells.max(-1) + 0.25 * (cells @ lum_w)                    # r,c,ch,cw
     C = cells.mean(axis=(2, 3))                                           # r,c,3
+    C_true = (cells ** 2.2).mean(axis=(2, 3))                             # real average colour, linear light
+    if match:
+        # characters can't light a whole cell: the brightest a cell can be is the densest glyph's ink. Scale the
+        # picture down just enough that its bright end (99th pct) fits under that, so light/dark shading survives
+        # instead of every bright area flattening at the limit. Only ever darkens, never brightens.
+        ink_top = np.sort((G ** 2.2).reshape(len(CHARS), -1).mean(1))[-2]
+        C_true = C_true * min(1.0, ink_top / max(np.percentile(C_true.max(-1), fit_pct), 1e-6))
     # draw colour = the cell's real colour, brightened by one gain for the whole
     # picture (so relative brightness between areas is kept), plus a bit of saturation
     C = C / max(np.percentile(C.max(-1), 98), 1e-3)
@@ -95,6 +102,13 @@ def convert(src, dst, size=(1920, 1080), cell=(6, 12), align="right", fit="fill"
     dens = G.reshape(n, -1).mean(1)
     cmax = np.sort(dens)[-2]
     want = t.mean(axis=(2, 3)).reshape(-1) * cmax                       # ink wanted per cell
+    if match and match_ink:
+        # a cell can only be as bright as its glyph's ink allows: ask for at least the ink its real colour needs
+        # (brightest linear channel), converted to the same units as dens
+        ink_lin = (G ** 2.2).reshape(n, -1).mean(1)
+        need_lin = C_true.max(-1).reshape(-1)
+        need = np.interp(need_lin, np.sort(ink_lin), dens[np.argsort(ink_lin)])
+        want = np.maximum(want, np.minimum(need, cmax))
     # shape: 3x5 coarse pattern, zero-mean + unit length, compared by correlation
     def coarse(a, r=4, c=3):
         h, w = a.shape[-2:]
@@ -109,6 +123,15 @@ def convert(src, dst, size=(1920, 1080), cell=(6, 12), align="right", fit="fill"
     ts = unit(tc)
     score = ((dens[None] - want[:, None]) / cmax) ** 2 * 6 - (ts @ gs.T) * edge[:, None] * 0.25
     best = score.argmin(1).reshape(rows, cols)
+    if match:
+        # --match: make each cell average to the original's colour (2026-11-30). On screen a cell is
+        # (its glyph's ink) x (colour), averaged in linear light, so colour = real colour / ink.
+        # No global boost, no extra saturation. If that would pass full brightness, the colour is
+        # scaled down as a whole (hue kept): that cell is as close as the ink allows.
+        ink = np.maximum((G[best] ** 2.2).mean(axis=(2, 3)), 0.01)[..., None]   # glyph ink in linear light
+        lin = C_true / ink
+        lin = lin / np.maximum(lin.max(-1, keepdims=True), 1)
+        D = lin ** (1 / 2.2)
     out_cells = G[best][..., None] * D[:, :, None, None, :]              # r,c,ch,cw,3
     art = out_cells.transpose(0, 2, 1, 3, 4).reshape(rows * ch, cols * cw, 3)
     aw, ah = cols * cw, rows * ch
@@ -133,10 +156,13 @@ if __name__ == "__main__":
     p.add_argument("--focus", type=float, default=0.5)
     p.add_argument("--invert", action="store_true", help="dark mode for light-background pictures (keeps colours)")
     p.add_argument("--trim", type=float, default=0.0, help="cut this fraction off every edge first (frames)")
+    p.add_argument("--match", action="store_true", help="colour each cell so it averages to the original's colour")
+    p.add_argument("--match-ink", action="store_true", help="with --match: pick denser glyphs where the colour needs more ink")
+    p.add_argument("--fit-pct", type=float, default=99.0, help="with --match: brightness percentile that must fit under the ink limit")
     p.add_argument("--floor", type=float, default=0.12, help="minimum ink in the darkest areas (0-1)")
     p.add_argument("--gamma", type=float, default=1.0, help=">1 = sparser/darker, <1 = denser")
     a = p.parse_args()
     w, h = map(int, a.size.lower().split("x"))
     cell = tuple(map(int, a.cell.lower().split("x")))
-    cols, rows = convert(a.src, a.dst, (w, h), cell, a.align, a.fit, a.focus, a.gamma, floor=a.floor, invert=a.invert, trim=a.trim)
+    cols, rows = convert(a.src, a.dst, (w, h), cell, a.align, a.fit, a.focus, a.gamma, floor=a.floor, invert=a.invert, trim=a.trim, match=a.match, match_ink=a.match_ink, fit_pct=a.fit_pct)
     print(f"{a.dst}: {cols}x{rows} characters")
