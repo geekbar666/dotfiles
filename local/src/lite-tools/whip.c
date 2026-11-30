@@ -20,9 +20,9 @@
 /* ---------------------------------------------------------------- config (same as the Electron version) */
 #define NUM_NODES 20
 #define SEG_LEN 34.0
-#define GRAVITY 0.72
-#define ITERATIONS 6
-#define DAMPING 0.87
+#define GRAVITY 0.55    /* was 0.72 (2026-11-30: more inertia) */
+#define ITERATIONS 4    /* was 6: fewer = looser, whippier */
+#define DAMPING 0.975   /* was 0.87: keeps 97.5% of its speed per frame, so the tip follows through ~300 px past your hand */
 #define CRACK_VEL 18.0
 #define CRACK_FRAMES 10
 #define TYPE_GAP_MS 3000
