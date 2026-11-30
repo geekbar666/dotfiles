@@ -21,8 +21,8 @@ tooltip label { color: #e6e6e6; }
 #workspaces button.active { color: #000000; background: #e6e6e6; }
 #workspaces button.empty { color: #4d4d4d; }
 #workspaces button:hover { background: #1a1a1a; color: #ffffff; box-shadow: none; }
-#window { padding: 0 10px 0 4px; }
-window#waybar.empty #window { background: transparent; }
+#custom-appname { padding: 0 10px 0 4px; }
+#custom-appname.empty { background: transparent; }
 
 #tray, #network, #bluetooth, #pulseaudio, #backlight, #power-profiles-daemon, #battery, #clock {
     padding: 0 9px;
@@ -41,11 +41,11 @@ window#waybar.empty #window { background: transparent; }
     color: #e6e6e6;
 }
 #custom-m-file:hover, #custom-m-edit:hover, #custom-m-view:hover, #custom-m-window:hover, #custom-m-help:hover,
-#window:hover, #custom-logo:hover { background: #1a1a1a; }
+#custom-appname:hover, #custom-logo:hover { background: #1a1a1a; }
 
 
 /* one style for everything on the bar: foot's text colour, same weight, never bold or italic */
-#custom-logo, #window, #custom-m-file, #custom-m-edit, #custom-m-view, #custom-m-window, #custom-m-help,
+#custom-logo, #custom-appname, #custom-m-file, #custom-m-edit, #custom-m-view, #custom-m-window, #custom-m-help,
 #network, #bluetooth, #pulseaudio, #battery, #clock {
     color: #e6e6e6;
     font-weight: 500;

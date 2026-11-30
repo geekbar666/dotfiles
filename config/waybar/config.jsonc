@@ -5,7 +5,7 @@
     "position": "top",
     "height": 26,
     "spacing": 0,
-    "modules-left": ["custom/logo", "hyprland/window", "custom/m-file", "custom/m-edit", "custom/m-view", "custom/m-window", "custom/m-help"],
+    "modules-left": ["custom/logo", "custom/appname", "custom/m-file", "custom/m-edit", "custom/m-view", "custom/m-window", "custom/m-help"],
     "modules-center": [],
     "modules-right": ["tray", "network", "bluetooth", "pulseaudio", "battery", "clock"],
 
@@ -15,32 +15,13 @@
         "on-click": "ds prefs",
         "on-click-right": "ds power"
     },
-    "hyprland/window": {
-        "format": "{class}",
-        "separate-outputs": true,
-        "icon": false,
-        "on-click": "ds appmenu app",
-        "rewrite": {
-            "foot": "Terminal",
-            "footclient": "Terminal",
-            "kitty": "Terminal",
-            "yazi": "Files",
-            "ds-popup": "System",
-            "macshell-settings": "Settings",
-            "helium": "Helium",
-            "net.imput.helium": "Helium",
-            "google-chrome": "Chrome",
-            "firefox-esr": "Firefox",
-            "org.kde.dolphin": "Dolphin",
-            "obsidian": "Obsidian",
-            "md.obsidian.Obsidian": "Obsidian",
-            "code": "Code",
-            "vesktop": "Discord",
-            "steam": "Steam",
-            "org.telegram.desktop": "Telegram",
-            "libreoffice-(.*)": "LibreOffice",
-            "(.*)": "$1"
-        }
+    // app name of the focused window; bar-appname ignores popups/menus (ds-popup, file-picker) so it doesn't flicker
+    "custom/appname": {
+        "exec": "bar-appname",
+        "return-type": "json",
+        "format": "{}",
+        "tooltip": false,
+        "on-click": "ds appmenu app"
     },
     "custom/m-file":   { "format": "File",   "tooltip": false, "on-click": "ds appmenu file" },
     "custom/m-edit":   { "format": "Edit",   "tooltip": false, "on-click": "ds appmenu edit" },
