@@ -1,10 +1,7 @@
-#!/usr/bin/env bash
-# claudewhip: toggle the whip overlay (2026-11-30). Starts it in the background (your terminal stays free);
-# running it again while it's up closes it. Log: ~/.cache/claude-whip.log. Old version: claudewhip.bak
-if pkill -f "^[^ ]*/claude-whip/node_modules/" 2>/dev/null; then
-    echo "whip put away"
-    exit 0
-fi
-cd /home/ethan/claude-whip || exit 1
-setsid -f npm start -- "$@" > "$HOME/.cache/claude-whip.log" 2>&1 < /dev/null
-echo "whip out (Escape or 'claudewhip' again to put it away)"
+#!/bin/sh
+# claudewhip: toggle the whip overlay (Super+Tab). Since 2026-11-30 it's the C rewrite ~/.local/bin/claude-whip
+# (source ~/.local/src/lite-tools/whip.c): on screen in ~6 ms. The old Electron version is still in ~/claude-whip
+# (npm start). Running this again, Esc or Tab closes it.
+if pkill -x claude-whip 2>/dev/null; then exit 0; fi
+pkill -f "^[^ ]*/claude-whip/node_modules/" 2>/dev/null   # an old Electron whip, if one is running
+exec setsid -f "$HOME/.local/bin/claude-whip" > /dev/null 2>&1 < /dev/null

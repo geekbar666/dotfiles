@@ -1,6 +1,6 @@
 # lite desktop tools in C (2026-11-29). `make install` builds and copies to ~/.local/bin.
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-function -Wno-format-truncation
-BIN = dsh menu-tui cal-tui wifi-tui bt-tui sound-tui run-tui system-prefs notif-tui litebar
+BIN = dsh menu-tui cal-tui wifi-tui bt-tui sound-tui run-tui system-prefs notif-tui litebar claude-whip
 DEST ?= $(HOME)/.local/bin
 
 all: $(BIN)
@@ -12,6 +12,10 @@ proto/%.c: proto/%.xml
 	wayland-scanner private-code $< $@
 litebar: litebar.c $(PROTO) $(PROTO:.c=.h)
 	$(CC) $(CFLAGS) -o $@ litebar.c $(PROTO) $$(pkg-config --cflags --libs wayland-client fcft pixman-1 libsystemd libpng) -l:libpulse.so.0
+	strip $@
+# claude-whip: the whip overlay (C rewrite of the Electron app, 2026-11-30)
+claude-whip: whip.c lt.h proto/wlr-layer-shell-unstable-v1.c proto/wlr-layer-shell-unstable-v1.h proto/xdg-shell.c proto/xdg-shell.h
+	$(CC) $(CFLAGS) -o $@ whip.c proto/wlr-layer-shell-unstable-v1.c proto/xdg-shell.c $$(pkg-config --cflags --libs wayland-client pixman-1) -lm
 	strip $@
 system-prefs: system-prefs.c lt.h   # needs libm (colour picker, 2026-11-30)
 	$(CC) $(CFLAGS) -o $@ $< -lm
