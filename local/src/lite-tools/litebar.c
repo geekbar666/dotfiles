@@ -293,7 +293,7 @@ static void draw(void) {
     x = bar_w;
     w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); text(img, x + 9, clock_text, C_FG);
     { const char *s = notif_unread ? "\U000f009a" : "\U000f009c";   /* filled bell = unread, outline = all read */
-      w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BELL, 0); text(img, x + 9, s, notif_count ? C_FG : C_GREY); }
+      w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BELL, 0); text(img, x + 9, s, C_FG); }   /* always white (2026-11-30) */
     if (bat_cap >= 0) {
         char bt_[32]; bat_text(bt_, sizeof bt_);
         w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0);
