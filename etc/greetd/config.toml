@@ -1,0 +1,13 @@
+# greetd replaces SDDM (2026-11-29). hyprlock (started by hyprland.lua) is the real login screen.
+[terminal]
+vt = 7   # Debian default; keeps clear of the text consoles (Ctrl+Alt+F2 etc.)
+
+# boot: log YOUR_USER straight into Hyprland (runs once per boot)
+[initial_session]
+command = "/home/YOUR_USER/.local/bin/hyprland-session"
+user = "YOUR_USER"
+
+# after logging out of Hyprland: plain text login on the console, then Hyprland again
+[default_session]
+command = "/usr/sbin/agreety --cmd /home/YOUR_USER/.local/bin/hyprland-session"
+user = "_greetd"
