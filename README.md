@@ -24,6 +24,12 @@ sudo apt install $(grep -v '^#' packages.txt)   # plus the hand-installed tools 
 | `local/bin/nm-applet-after-unlock` | starts nm-applet after the login lock, with its tray icon hidden |
 | `local/share/applications/` | launchers for Helium, ncspot, yazi, task manager |
 | `wallpapers/` | fish ASCII wallpaper |
+| `etc/greetd/` | greetd login config (auto-login into Hyprland, then the lock screen); replace `YOUR_USER` |
+| `etc/ramtune/` | RAM tuning for a 16 GB laptop: zram (zstd), swappiness, smaller kernel reserves, idle reclaim timer, journald cap, unused services/drivers off. Run the `step*.sh` / `install.sh` scripts with sudo; read them first |
 
 Not included on purpose: Wi-Fi/VPN profiles, keyrings, browser profiles, shell history, fish universal
 variables, app logins, and any downloaded binaries.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
