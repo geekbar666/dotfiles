@@ -1,6 +1,6 @@
 [filechooser]
 cmd=$HOME/.config/xdg-desktop-portal-termfilechooser/yazi-picker.sh
 default_dir=$HOME
-create_help_file=0
+create_help_file=1
 open_mode=suggested
 save_mode=suggested
