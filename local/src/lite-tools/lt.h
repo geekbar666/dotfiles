@@ -347,7 +347,7 @@ static void wrs(const char *s) { wr(s, strlen(s)); }
 static void tui_end(void) {
     if (!tui_on) return;
     tui_on = 0;
-    if (tui_mouse) wrs("\033[?1003l\033[?1000l\033[?1006l");
+    if (tui_mouse) wrs("\033[?1003l\033[?1002l\033[?1000l\033[?1006l");
     wrs("\033[0m\033[?25h\033[?1049l");
     tcsetattr(0, TCSAFLUSH, &tio_orig);
 }

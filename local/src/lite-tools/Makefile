@@ -13,6 +13,9 @@ proto/%.c: proto/%.xml
 litebar: litebar.c $(PROTO) $(PROTO:.c=.h)
 	$(CC) $(CFLAGS) -o $@ litebar.c $(PROTO) $$(pkg-config --cflags --libs wayland-client fcft pixman-1 libsystemd libpng) -l:libpulse.so.0
 	strip $@
+system-prefs: system-prefs.c lt.h   # needs libm (colour picker, 2026-11-30)
+	$(CC) $(CFLAGS) -o $@ $< -lm
+	strip $@
 %: %.c lt.h
 	$(CC) $(CFLAGS) -o $@ $<
 	strip $@

@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <math.h>
 
 static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1100], WALLS[1100], EE_OUT[1100], EE_IN[1100];
 
@@ -495,7 +496,141 @@ static int wall_preview(Item *it, int x, int wd, int top, int hgt) {
     else if (level == 1) putn(++y, x + 1, "Enter to choose another", A_GREY, wd - 1);
     return 1;
 }
+/* ------------------------------------------------------------------ colour picker (2026-11-30)
+ * Appearance › a colour + Enter opens this in the right-hand column instead of a separate window: a shade square
+ * (saturation across, brightness down; two colour pixels per cell with ▀), a hue bar, old/new swatches with a text
+ * sample, and the hex. Keys: arrows/hjkl move (HJKL fine), [ ] hue (with { } big steps), # type a hex, Enter apply
+ * (lite-theme color ROLE HEX), Esc/Backspace cancel. Mouse: click or drag in the square / hue bar.
+ * Drawn through lt.h's overlay (lt_ov), which can hold its own cursor moves and truecolour. */
+static struct { int on, sid; const char *role, *label; double h, s, v; unsigned old; int hex; char hb[8]; int hn;
+                int sx, sy, sw, sh, hx, hy, hw; } pk;
+static Str pk_ov;
+static unsigned th_hex(const char *role) {   /* a colour of the active theme */
+    char p[1100]; snapf(p, sizeof p, "%s/.config/lite/theme.conf", HOME_);
+    char *t = slurp(p); unsigned c = 0; size_t rl = strlen(role);
+    if (t) { for (char *l = strtok(t, "\n"); l; l = strtok(NULL, "\n")) if (!strncmp(l, role, rl) && l[rl] == '=') c = (unsigned)strtoul(l + rl + 1 + (l[rl + 1] == '#'), NULL, 16); free(t); }
+    return c & 0xffffff;
+}
+static unsigned hsv_rgb(double h, double s, double v) {
+    h = fmod(fmod(h, 360) + 360, 360) / 60; int i = (int)h; double f = h - i, p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f)), r, g, b;
+    switch (i) { case 0: r = v; g = t; b = p; break; case 1: r = q; g = v; b = p; break; case 2: r = p; g = v; b = t; break;
+                 case 3: r = p; g = q; b = v; break; case 4: r = t; g = p; b = v; break; default: r = v; g = p; b = q; }
+    return (unsigned)(r * 255 + .5) << 16 | (unsigned)(g * 255 + .5) << 8 | (unsigned)(b * 255 + .5);
+}
+static void rgb_hsv(unsigned c, double *h, double *s, double *v) {
+    double r = (c >> 16 & 255) / 255.0, g = (c >> 8 & 255) / 255.0, b = (c & 255) / 255.0;
+    double mx = fmax(r, fmax(g, b)), mn = fmin(r, fmin(g, b)), d = mx - mn;
+    *v = mx; *s = mx > 0 ? d / mx : 0;
+    if (d <= 0) return;   /* grey: keep the hue we had */
+    double hh = mx == r ? fmod((g - b) / d, 6) : mx == g ? (b - r) / d + 2 : (r - g) / d + 4;
+    *h = fmod(hh * 60 + 360, 360);
+}
+static const char *pk_role(int sid, const char **label) {
+    switch (sid) { case A_PICK_BG: *label = "Background"; return "bg"; case A_PICK_FG: *label = "Text"; return "fg";
+                   case A_PICK_SOFT: *label = "Soft text"; return "soft"; case A_PICK_DIM: *label = "Dim"; return "dim";
+                   case A_PICK_LINE: *label = "Lines"; return "line"; }
+    return NULL;
+}
+static void picker_open(Item *it) {
+    const char *lbl; const char *role = pk_role(it->sid, &lbl); if (!role) return;
+    memset(&pk, 0, sizeof pk); pk.on = 1; pk.sid = it->sid; pk.role = role; pk.label = lbl;
+    pk.old = th_hex(role); pk.h = 210; rgb_hsv(pk.old, &pk.h, &pk.s, &pk.v);
+    wrs("\033[?1002h\033[?1006h"); tui_mouse = 1;   /* clicks + drags while the picker is open */
+}
+static void picker_close(void) { pk.on = 0; wrs("\033[?1002l\033[?1006l"); tui_mouse = 0; }
+static void ov_fgbg(Str *o, unsigned f, unsigned b) { sprintf_(o, "\033[0;38;2;%u;%u;%u;48;2;%u;%u;%u", f >> 16, f >> 8 & 255, f & 255, b >> 16, b >> 8 & 255, b & 255); sputs(o, "m"); }
+static void picker_draw(int x, int wd, int top, int hgt) {
+    unsigned nw = hsv_rgb(pk.h, pk.s, pk.v);
+    char l[300]; int y = top + 1;
+    snapf(l, sizeof l, "%s", pk.label); putn(y, x + 1, l, A_BOLD, wd - 1);
+    if (pk.hex) snapf(l, sizeof l, "#%s_", pk.hb); else snapf(l, sizeof l, "#%06x", nw);
+    putn(y, x + wd - 1 - (int)strlen(l), l, pk.hex ? A_REV : A_BOLD, (int)strlen(l));
+    y += 2;
+    int fw = wd - 2, fh = hgt - 13 < 12 ? (hgt - 13 < 4 ? 4 : hgt - 13) : 12;
+    pk.sx = x + 1; pk.sy = y; pk.sw = fw; pk.sh = fh;
+    pk_ov.n = 0; if (!pk_ov.s) { pk_ov.s = xmalloc(64); pk_ov.cap = 64; } pk_ov.s[0] = 0;
+    /* shade square: saturation 0..1 left→right, brightness 1..0 top→bottom; marker at the current shade */
+    int mc = (int)(pk.s * (fw - 1) + .5), mr = (int)((1 - pk.v) * (2 * fh - 1) + .5);
+    for (int r = 0; r < fh; r++) {
+        sprintf_(&pk_ov, "\033[%d;%dH", y + r + 1, pk.sx + 1);
+        for (int c = 0; c < fw; c++) {
+            double S = fw > 1 ? (double)c / (fw - 1) : 0, V1 = 1 - (2.0 * r) / (2 * fh - 1), V2 = 1 - (2.0 * r + 1) / (2 * fh - 1);
+            unsigned a = hsv_rgb(pk.h, S, V1), b = hsv_rgb(pk.h, S, V2);
+            if (c == mc && (mr == 2 * r || mr == 2 * r + 1)) { unsigned m = (mr == 2 * r ? V1 : V2) > .55 ? 0x000000 : 0xffffff; ov_fgbg(&pk_ov, m, mr == 2 * r ? a : b); sputs(&pk_ov, "◆"); }
+            else { ov_fgbg(&pk_ov, a, b); sputs(&pk_ov, "▀"); }
+        }
+    }
+    y += fh + 1;
+    /* hue bar + marker */
+    pk.hx = x + 1; pk.hy = y; pk.hw = fw;
+    sprintf_(&pk_ov, "\033[%d;%dH", y + 1, pk.hx + 1);
+    for (int c = 0; c < fw; c++) { unsigned a = hsv_rgb(fw > 1 ? 360.0 * c / (fw - 1) : 0, 1, 1); ov_fgbg(&pk_ov, a, a); sputs(&pk_ov, " "); }
+    int hc = (int)(pk.h / 360 * (fw - 1) + .5); putn(y + 1, x + 1 + hc, "▲", 0, 1);
+    y += 3;
+    /* swatches: old | new, then a sample line with the new colour in place */
+    putn(y, x + 1, "old", A_GREY, 3); putn(y, x + 1 + fw / 2, "new", A_GREY, 3);
+    /* thin grey frame edges so a swatch the same colour as the background still shows */
+    /* swatches sit at columns x+5 .. x+fw/2-2 (old) and x+fw/2+5 .. x+fw-2 (new) */
+    putn(y, x + 4, "▕", A_GREY, 1); putn(y, x + fw / 2 - 1, "▏", A_GREY, 1);
+    putn(y, x + fw / 2 + 4, "▕", A_GREY, 1); putn(y, x + fw - 1, "▏", A_GREY, 1);
+    sprintf_(&pk_ov, "\033[%d;%dH", y + 1, x + 1 + 5); ov_fgbg(&pk_ov, pk.old, pk.old); for (int i = 0; i < fw / 2 - 6; i++) sputs(&pk_ov, " ");
+    sprintf_(&pk_ov, "\033[%d;%dH", y + 1, x + 1 + fw / 2 + 5); ov_fgbg(&pk_ov, nw, nw); for (int i = 0; i < fw - fw / 2 - 6; i++) sputs(&pk_ov, " ");
+    y += 1;
+    unsigned sbg = th_hex("bg"), sfg = th_hex("fg");
+    if (!strcmp(pk.role, "bg")) sbg = nw; else sfg = nw;
+    sprintf_(&pk_ov, "\033[%d;%dH", y + 1, x + 2); ov_fgbg(&pk_ov, sfg, sbg);
+    { char smp[200]; snapf(smp, sizeof smp, " The quick brown fox jumps over"); Str t = {0}; sputs(&t, smp); while ((int)u8len(t.s) < fw) sputs(&t, " "); char f[400]; fit(f, sizeof f, t.s, fw); sputs(&pk_ov, f); free(t.s); }
+    sputs(&pk_ov, "\033[0m");
+    y += 2;
+    putn(y++, x + 1, "←↑↓→ shade (HJKL fine)", A_GREY, wd - 1);
+    putn(y++, x + 1, "[ ] hue (hold = faster)  { } jump", A_GREY, wd - 1);
+    putn(y++, x + 1, "# type hex   mouse: click / drag", A_GREY, wd - 1);
+    putn(y++, x + 1, "Enter apply   Esc cancel", A_GREY, wd - 1);
+    lt_ov = pk_ov.s; lt_ov_y = 0; lt_ov_x = 0;   /* the overlay carries its own positions */
+}
+static void picker_apply(void) {
+    char hx[8]; snapf(hx, sizeof hx, "%06x", hsv_rgb(pk.h, pk.s, pk.v));
+    free(RUN(0, 15000, NULL, "lite-theme", "color", (char *)pk.role, hx));
+    lt_theme_load();
+    for (int s2 = 0; s2 < NS; s2++) for (int i = 0; i < S[s2].n; i++) if (S[s2].it[i].gid == G_TEXT) S[s2].it[i].t = 0;
+    snapf(msg, sizeof msg, "%s → #%s (Custom theme)", pk.label, hx);
+    picker_close();
+}
+static void picker_key(int k) {
+    double cs = pk.sw > 1 ? 1.0 / (pk.sw - 1) : .05, cv = pk.sh > 0 ? 1.0 / (2 * pk.sh - 1) : .05;
+    if (pk.hex) {   /* typing a hex code */
+        if (isxdigit(k) && pk.hn < 6) { pk.hb[pk.hn++] = (char)tolower(k); pk.hb[pk.hn] = 0; }
+        else if (k == K_BS && pk.hn) pk.hb[--pk.hn] = 0;
+        else if (k == K_ESC) pk.hex = 0;
+        else if (k == K_ENTER && pk.hn == 6) { rgb_hsv((unsigned)strtoul(pk.hb, NULL, 16), &pk.h, &pk.s, &pk.v); pk.hex = 0; }
+        return;
+    }
+    if (k == K_MOUSE) {
+        if (!m_press || (m_btn & ~32) != 0) return;   /* left button press or drag only */
+        if (m_y >= pk.sy && m_y < pk.sy + pk.sh && m_x >= pk.sx && m_x < pk.sx + pk.sw) {
+            pk.s = pk.sw > 1 ? (double)(m_x - pk.sx) / (pk.sw - 1) : 0;
+            pk.v = 1 - (double)(m_y - pk.sy) / (pk.sh > 1 ? pk.sh - 1 : 1);
+        } else if (m_y == pk.hy && m_x >= pk.hx && m_x < pk.hx + pk.hw) pk.h = pk.hw > 1 ? 360.0 * (m_x - pk.hx) / (pk.hw - 1) : 0;
+        return;
+    }
+    switch (k) {
+    case K_LEFT: case 'h': pk.s -= cs; break;   case K_RIGHT: case 'l': pk.s += cs; break;
+    case K_UP: case 'k': pk.v += cv; break;     case K_DOWN: case 'j': pk.v -= cv; break;
+    case 'H': pk.s -= .01; break; case 'L': pk.s += .01; break; case 'K': pk.v += .01; break; case 'J': pk.v -= .01; break;
+    case '[': case ']': {   /* held down it speeds up: 3° per step, growing to 24° (about 1 s for a full turn) */
+        static long long last; static double step = 3; long long t = now_ms();
+        step = t - last < 200 ? (step * 1.35 > 24 ? 24 : step * 1.35) : 3; last = t;
+        pk.h += k == ']' ? step : -step; break; }
+    case '{': pk.h -= 30; break; case '}': pk.h += 30; break;
+    case '#': pk.hex = 1; pk.hn = 0; pk.hb[0] = 0; break;
+    case K_ENTER: picker_apply(); return;
+    case K_ESC: case K_BS: picker_close(); return;
+    }
+    pk.s = pk.s < 0 ? 0 : pk.s > 1 ? 1 : pk.s; pk.v = pk.v < 0 ? 0 : pk.v > 1 ? 1 : pk.v; pk.h = fmod(pk.h + 360, 360);
+}
+
 static void preview_item(int x, int wd, int top, int hgt) {
+    if (pk.on) { picker_draw(x, wd, top, hgt); return; }
     Item *it = item(); if (!it) return;
     if (it->gid == G_WALL && level >= 1 && wall_preview(it, x, wd, top, hgt)) return;
     if (level == 1 && (it->type == T_BOOL || it->type == T_ENUM || it->type == T_INT || it->type == T_FLOAT)) {
@@ -596,7 +731,7 @@ static void enter(void) {
     if (level == 0) { if (nitems()) level = 1; return; }
     Item *it = item(); if (!it) return;
     if (level == 1) {
-        if (it->type == T_ACTION) { action(it); return; }
+        if (it->type == T_ACTION) { const char *lb; if (pk_role(it->sid, &lb)) picker_open(it); else action(it); return; }
         if (it->type == T_INFO) return;
         curs[2] = value_index(it); offs[2] = 0; level = 2;
     } else {
@@ -633,6 +768,11 @@ int main(int argc, char **argv) {
         int k = tui_key(1000);
         if (k == K_NONE || k == K_JOB || k == K_RESIZE) continue;
         if (help) { help = 0; continue; }
+        if (pk.on) {   /* handle every key already waiting before drawing again, so held keys never queue up */
+            picker_key(k);
+            for (int k2; pk.on && (k2 = tui_key(0)) != K_NONE; ) if (k2 != K_JOB && k2 != K_RESIZE) picker_key(k2);
+            continue;
+        }
         if (pending_g) { pending_g = 0; if (k == 'g') { move(0, 0); continue; } }
         if (k == 'q') return 0;
         else if (k == 'k' || k == K_UP) move(-1, -1);
