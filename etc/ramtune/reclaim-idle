@@ -1,5 +1,5 @@
 #!/bin/sh
-# reclaim-idle (2026-11-29): every 10 min, push the coldest 5% of anonymous memory of the
+# reclaim-idle (2026-11-29): every 10 min, push the coldest 15% of anonymous memory of the
 # system services, user services and the Hyprland session into zram (compressed RAM).
 # Skips a group that is already under memory pressure. Pages come back instantly when used.
 # Undo: sudo systemctl disable --now reclaim-idle.timer
@@ -10,7 +10,7 @@ for cg in /sys/fs/cgroup/system.slice \
     p=$(sed -n 's/^some avg10=\([0-9.]*\).*/\1/p' "$cg/memory.pressure")
     awk -v p="${p:-0}" 'BEGIN { exit !(p < 1.0) }' || continue
     anon=$(awk '$1 == "anon" { print $2 }' "$cg/memory.stat")
-    amt=$(( ${anon:-0} / 20 ))
+    amt=$(( ${anon:-0} * 15 / 100 ))
     [ "$amt" -gt 1048576 ] || continue
     echo "$amt swappiness=200" > "$cg/memory.reclaim" 2>/dev/null
 done
