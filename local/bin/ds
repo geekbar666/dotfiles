@@ -105,6 +105,7 @@ prefs)      popup 104x28 system-prefs "$2" ;;
 about)      # About This Computer: fastfetch with its normal colours
     popup 92x20 sh -c 'clear; fastfetch --structure "Title:Separator:OS:Host:Kernel:Uptime:Packages:WM:CPU:GPU:Memory:Swap:Disk:LocalIp:Battery:Break:Colors"; printf "\n  press any key"; stty -echo -icanon; dd bs=1 count=1 >/dev/null 2>&1' ;;
 calendar)   popup 70x12 cal-tui ;;
+notifications) popup 56x24 notif-tui ;;   # bell in the bar: notification history (2026-11-30)
 power-mode)
     now=$(powerprofilesctl get)
     dropdown power-mode "power-saver|$([ "$now" = power-saver ] && echo ●)" "balanced|$([ "$now" = balanced ] && echo ●)" "performance|$([ "$now" = performance ] && echo ●)" || exit 0
@@ -183,6 +184,6 @@ appmenu)        # macOS-style menus on the bar: ds appmenu app|file|edit|view|wi
         esac ;;
     esac ;;
 *)
-    echo "usage: ds start|login-lock|lock|launcher|run|clipboard|emoji|bar-toggle|switcher|wallpapers|screenshot|osd <volume|mic|brightness>|msg <text>|power|settings|wifi|bluetooth|sound|calendar|power-mode|prefs [section]|about|appmenu <app|file|edit|view|window|help>"
+    echo "usage: ds start|login-lock|lock|launcher|run|clipboard|emoji|bar-toggle|switcher|wallpapers|screenshot|osd <volume|mic|brightness>|msg <text>|power|settings|wifi|bluetooth|sound|calendar|notifications|power-mode|prefs [section]|about|appmenu <app|file|edit|view|window|help>"
     exit 1 ;;
 esac

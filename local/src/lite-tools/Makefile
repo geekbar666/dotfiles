@@ -1,6 +1,6 @@
 # lite desktop tools in C (2026-11-29). `make install` builds and copies to ~/.local/bin.
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-function -Wno-format-truncation
-BIN = dsh menu-tui cal-tui wifi-tui bt-tui sound-tui run-tui system-prefs litebar
+BIN = dsh menu-tui cal-tui wifi-tui bt-tui sound-tui run-tui system-prefs notif-tui litebar
 DEST ?= $(HOME)/.local/bin
 
 all: $(BIN)

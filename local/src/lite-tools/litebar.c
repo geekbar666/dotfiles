@@ -2,6 +2,8 @@
  * Same layout, colours, font and clicks as ~/.config/waybar (config.jsonc + style.css).
  * Hover panels (2026-11-30), like waybar's tooltips: battery (% · time left, one line, like waybar), Wi-Fi (network, signal, IP), Bluetooth (connected devices), sound (output, volume),
  * clock (month calendar, today inverted), tray icons (app title).
+ * Bell (2026-11-30): records every notification (D-Bus monitor on Notify) to ~/.local/state/lite/notifications.tsv;
+ * filled bell = unread, hover = newest one, click = notif-tui (history, Clear All). SIGUSR2 also re-reads it.
  *   left : logo · app name · File Edit View Window Help      right: tray · wifi · bluetooth · sound · battery · clock
  * Libraries: wayland-client + wlr-layer-shell, fcft + pixman (shared with the foot server), sd-bus (libsystemd),
  * libpulse (volume, declared by hand below, no -dev package needed), libpng (tray icons from the icon theme).
@@ -117,9 +119,13 @@ static int bat_cap = -1; static char bat_status[32];
 static char clock_text[64], clock_fmt[64] = "%a %d %b  %I:%M %p";
 static int font_px = 13, bat_pct;
 static int net_dirty = 1, bt_dirty = 1;
+/* notification history (bell) */
+static sd_bus *monbus;
+static char notif_path[512], notif_seen_path[512];
+static int notif_count, notif_unread;
 
 /* clickable areas from the last draw */
-enum { A_LOGO, A_APP, A_FILE, A_EDIT, A_VIEW, A_WINDOW, A_HELP, A_TRAY, A_NET, A_BT, A_VOL, A_BAT, A_CLOCK };
+enum { A_LOGO, A_APP, A_FILE, A_EDIT, A_VIEW, A_WINDOW, A_HELP, A_TRAY, A_NET, A_BT, A_VOL, A_BAT, A_BELL, A_CLOCK };
 typedef struct { int x0, x1, kind, idx; } Area;
 static Area areas[64]; static int nareas;
 static int ptr_x = -1, ptr_in, hover = -1;
@@ -286,6 +292,8 @@ static void draw(void) {
     /* right, from the edge inwards */
     x = bar_w;
     w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); text(img, x + 9, clock_text, C_FG);
+    { const char *s = notif_unread ? "\U000f009a" : "\U000f009c";   /* filled bell = unread, outline = all read */
+      w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BELL, 0); text(img, x + 9, s, notif_count ? C_FG : C_GREY); }
     if (bat_cap >= 0) {
         char bt_[32]; bat_text(bt_, sizeof bt_);
         w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0);
@@ -978,6 +986,7 @@ static void click(uint32_t button) {
         case A_VOL:    if (L) spawn("ds sound"); else if (R) spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"); break;
         case A_BAT:    if (L) spawn("ds power-mode"); break;
         case A_CLOCK:  if (L) spawn("ds calendar"); break;
+        case A_BELL:   if (L) spawn("ds notifications"); break;
         case A_TRAY:   tray_click(a->idx, button); break;
         }
         return;
@@ -988,6 +997,70 @@ static void scroll(int dir) {
         if (areas[i].kind == A_VOL && ptr_x >= areas[i].x0 && ptr_x < areas[i].x1)
             spawn(dir < 0 ? "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+" : "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
 }
+/* ---------------------------------------------------------------- notification history */
+static void notif_clean(char *s) { for (; *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' '; }
+static void notif_load(void) {   /* count entries and unread ones (newer than the .seen time) */
+    char v[64]; long long seen = 0;
+    if (read_file(notif_seen_path, v, sizeof v)) seen = atoll(v);
+    int c = 0, u = 0; FILE *f = fopen(notif_path, "r"); char line[4096];
+    while (f && fgets(line, sizeof line, f)) { if (line[0] == '\n') continue; c++; if (atoll(line) > seen) u++; }
+    if (f) fclose(f);
+    if (c != notif_count || u != notif_unread) { notif_count = c; notif_unread = u; need_draw = 1; }
+}
+static void notif_record(sd_bus_message *m) {
+    const char *app = "", *icon = "", *sum = "", *body = ""; uint32_t rid = 0;
+    if (sd_bus_message_read(m, "susss", &app, &rid, &icon, &sum, &body) < 0) return;
+    char a[128], su[512], bo[1024];
+    snprintf(a, sizeof a, "%s", app ? app : ""); snprintf(su, sizeof su, "%s", sum ? sum : ""); snprintf(bo, sizeof bo, "%s", body ? body : "");
+    notif_clean(a); notif_clean(su); notif_clean(bo);
+    if (!*su && !*bo) return;
+    FILE *f = fopen(notif_path, "a"); if (!f) return;
+    fprintf(f, "%lld\t%s\t%s\t%s\n", (long long)time(NULL), a, su, bo);
+    fclose(f);
+    if (notif_count + 1 > 200) {   /* keep the newest 100 */
+        char *all = slurp(notif_path);
+        if (all) {
+            int n = 0; for (char *q = all; *q; q++) if (*q == '\n') n++;
+            char *q = all; for (int skip = n - 100; skip > 0 && q; skip--) { q = strchr(q, '\n'); if (q) q++; }
+            if (q) { char tmp[600]; snprintf(tmp, sizeof tmp, "%s.tmp", notif_path); FILE *o = fopen(tmp, "w"); if (o) { fputs(q, o); fclose(o); rename(tmp, notif_path); } }
+            free(all);
+        }
+    }
+    notif_load();
+}
+static void notif_init(void) {
+    const char *h = getenv("HOME"); if (!h) h = "/tmp";
+    char dir[400]; snprintf(dir, sizeof dir, "%s/.local/state", h); mkdir(dir, 0755);
+    snprintf(dir, sizeof dir, "%s/.local/state/lite", h); mkdir(dir, 0755);
+    snprintf(notif_path, sizeof notif_path, "%s/notifications.tsv", dir);
+    snprintf(notif_seen_path, sizeof notif_seen_path, "%s/notifications.seen", dir);
+    notif_load();
+    /* a second session-bus connection that only watches Notify calls (like `busctl monitor`) */
+    const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS"); char ab[256];
+    if (!addr || !*addr) { const char *rt = getenv("XDG_RUNTIME_DIR"); snprintf(ab, sizeof ab, "unix:path=%s/bus", rt ? rt : "/run/user/1000"); addr = ab; }
+    if (sd_bus_new(&monbus) < 0) { monbus = NULL; return; }
+    sd_bus_set_monitor(monbus, 1); sd_bus_set_bus_client(monbus, 1); sd_bus_set_address(monbus, addr);
+    if (sd_bus_start(monbus) < 0) { sd_bus_unref(monbus); monbus = NULL; return; }
+    sd_bus_message *call = NULL;
+    sd_bus_message_new_method_call(monbus, &call, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Monitoring", "BecomeMonitor");
+    sd_bus_message_append(call, "as", 1, "type='method_call',interface='org.freedesktop.Notifications',member='Notify'");
+    sd_bus_message_append(call, "u", 0);
+    sd_bus_error e = SD_BUS_ERROR_NULL;
+    int r = sd_bus_call(monbus, call, 0, &e, NULL);
+    sd_bus_message_unref(call); sd_bus_error_free(&e);
+    if (r < 0) { fprintf(stderr, "litebar: notification monitor: %s\n", strerror(-r)); sd_bus_unref(monbus); monbus = NULL; }
+}
+static void notif_process(void) {
+    if (!monbus) return;
+    for (;;) {
+        sd_bus_message *m = NULL;
+        int r = sd_bus_process(monbus, &m);
+        if (r < 0) { sd_bus_unref(monbus); monbus = NULL; return; }
+        if (m) { if (sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "Notify")) notif_record(m); sd_bus_message_unref(m); }
+        if (r == 0) return;
+    }
+}
+
 /* ---------------------------------------------------------------- hover panel */
 static int tip_for(int k) { return k >= A_TRAY; }
 static long long sys_ll(const char *name) {
@@ -1091,6 +1164,39 @@ static int rows_tray(Row *rows, int idx) {
     free(title);
     return r;
 }
+static void cut_cols(char *o, size_t n, const char *s, int w) {   /* s cut to w columns, ending in … if longer */
+    int total = 0; for (const char *p = s; *p; p++) if (((unsigned char)*p & 0xC0) != 0x80) total++;
+    int keep = total <= w ? total : w - 1, c = 0; size_t k = 0;
+    for (const char *p = s; *p && c < keep; c++) {
+        int len = 1; while ((((unsigned char)p[len]) & 0xC0) == 0x80) len++;
+        if (k + len + 4 >= n) break;
+        memcpy(o + k, p, len); k += len; p += len;
+    }
+    if (total > w && k + 4 < n) { memcpy(o + k, "…", 3); k += 3; }
+    o[k] = 0;
+}
+static int rows_bell(Row *rows) {   /* newest notification: app · time, summary, body */
+    int r = 0;
+    snprintf(tip_title, sizeof tip_title, "Notifications");
+    FILE *f = fopen(notif_path, "r"); char line[4096], last[4096] = "";
+    while (f && fgets(line, sizeof line, f)) if (line[0] != '\n') snprintf(last, sizeof last, "%s", line);
+    if (f) fclose(f);
+    if (!*last) { LINE("nothing new"); return r; }
+    last[strcspn(last, "\n")] = 0;
+    char *q = last, *t = strsep(&q, "\t"), *app = strsep(&q, "\t"), *sum = strsep(&q, "\t"), *body = q ? q : "";
+    time_t tt = atoll(t), now = time(NULL); struct tm a; localtime_r(&tt, &a);
+    char hm[32], ago[32]; strftime(hm, sizeof hm, "%I:%M %p", &a); if (hm[0] == '0') memmove(hm, hm + 1, strlen(hm));
+    long d = (long)(now - tt);
+    if (d < 60) snprintf(ago, sizeof ago, "now"); else if (d < 3600) snprintf(ago, sizeof ago, "%ld min ago", d / 60);
+    else if (d < 86400) snprintf(ago, sizeof ago, "%ld h ago", d / 3600); else strftime(ago, sizeof ago, "%a %d %b", &a);
+    char c[64];
+    cut_cols(c, sizeof c, app && *app ? app : "notification", 20);
+    LINE("%s  ·  %s, %s", c, hm, ago); rows[r - 1].dim = 1;
+    if (sum && *sum) { cut_cols(c, sizeof c, sum, 44); LINE("%s", c); }
+    if (*body) { cut_cols(c, sizeof c, body, 44); LINE("%s", c); rows[r - 1].dim = 1; }
+    if (notif_unread > 1) { LINE("+ %d more unread", notif_unread - 1); rows[r - 1].dim = 1; }
+    return r;
+}
 static int tip_idx;
 static int tip_rows(Row *rows) {
     switch (tip_kind) {
@@ -1099,6 +1205,7 @@ static int tip_rows(Row *rows) {
     case A_BT: return rows_bt(rows);
     case A_VOL: return rows_vol(rows);
     case A_CLOCK: return rows_clock(rows);
+    case A_BELL: return rows_bell(rows);
     case A_TRAY: return rows_tray(rows, tip_idx);
     }
     return 0;
@@ -1311,6 +1418,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     iw = n; f[n++] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 };
     if (sysbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(sysbus), sd_bus_get_events(sysbus), 0 }; }
     if (userbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(userbus), sd_bus_get_events(userbus), 0 }; }
+    if (monbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(monbus), sd_bus_get_events(monbus), 0 }; }
     if (hyfd >= 0) { ihy = n; f[n++] = (struct pollfd){ hyfd, POLLIN, 0 }; }
     isig = n; f[n++] = (struct pollfd){ sigfd, POLLIN, 0 };
     if (menu_fd >= 0) { imenu = n; f[n++] = (struct pollfd){ menu_fd, POLLIN, 0 }; }
@@ -1336,13 +1444,13 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (f[iw].revents & (POLLERR | POLLHUP)) exit(1);
     if (wl_display_dispatch_pending(dpy) < 0) exit(1);
 
-    bus_process(sysbus); bus_process(userbus);
+    bus_process(sysbus); bus_process(userbus); notif_process();
     if (ihy >= 0 && f[ihy].revents) hypr_read();
     if (f[isig].revents & POLLIN) {
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
-            else if (si.ssi_signo == SIGUSR2) settings_load();
+            else if (si.ssi_signo == SIGUSR2) { settings_load(); notif_load(); }
             else exit(0);
         }
     }
@@ -1403,6 +1511,7 @@ int main(void) {
     pa_connect();
 
     bat_update(); next_bat = now_ms() + 5000;
+    notif_init();
     hypr_init();
 
     for (;;) {

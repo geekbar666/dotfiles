@@ -143,7 +143,7 @@ static int cmd_popup(int argc, char **argv) {
     av[n++] = "-o"; av[n++] = "locked-title=yes"; av[n++] = "-W"; av[n++] = (char *)size;
     av[n++] = "-o"; av[n++] = "pad=0x0";
     /* our own popups unroll downwards (see "popup reveal" in lt.h): transparent foot + LT_REVEAL for the program */
-    static const char *lt[] = { "menu-tui", "cal-tui", "wifi-tui", "bt-tui", "sound-tui", "run-tui", "system-prefs", NULL };
+    static const char *lt[] = { "menu-tui", "cal-tui", "wifi-tui", "bt-tui", "sound-tui", "run-tui", "system-prefs", "notif-tui", NULL };
     const char *base = strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1];
     int reveal = 0; for (int i = 0; lt[i]; i++) reveal |= !strcmp(base, lt[i]);
     char rv[64]; snapf(rv, sizeof rv, "LT_REVEAL=%s", size);
