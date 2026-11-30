@@ -1,5 +1,7 @@
 /* litebar: the lite desktop's top bar, a small C replacement for waybar (2026-11-30).
- * Same layout, colours, font and clicks as ~/.config/waybar (config.jsonc + style.css), no tooltips.
+ * Same layout, colours, font and clicks as ~/.config/waybar (config.jsonc + style.css).
+ * Hover panels (2026-11-30), like waybar's tooltips: battery (% · time left, one line, like waybar), Wi-Fi (network, signal, IP), Bluetooth (connected devices), sound (output, volume),
+ * clock (month calendar, today inverted), tray icons (app title).
  *   left : logo · app name · File Edit View Window Help      right: tray · wifi · bluetooth · sound · battery · clock
  * Libraries: wayland-client + wlr-layer-shell, fcft + pixman (shared with the foot server), sd-bus (libsystemd),
  * libpulse (volume, declared by hand below, no -dev package needed), libpng (tray icons from the icon theme).
@@ -27,6 +29,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
 
 #include <fcft/fcft.h>
 #include <pixman.h>
@@ -41,6 +47,8 @@
 #define FONT      "JetBrainsMono Nerd Font:pixelsize=%d:style=Medium"
 #define C_FG      0xe6e6e6
 #define C_GREY    0x4d4d4d
+#define C_DIM     0x808080
+#define TIP_DELAY 300   /* ms of hovering before the panel shows */
 #define C_HOVER   0x1a1a1a
 #define TRAY_ICON 15
 #define TRAY_GAP  8
@@ -104,7 +112,7 @@ static long long pa_retry_at, hy_retry_at, next_clock, next_bat;
 static char appname[128];
 static enum { NET_WIFI, NET_ETH, NET_DOWN, NET_OFF } net = NET_DOWN;
 static enum { BT_ON, BT_CONN, BT_OFF, BT_NONE } bt = BT_NONE;
-static int vol = -1, muted;
+static int vol = -1, muted; static char sink_desc[128];
 static int bat_cap = -1; static char bat_status[32];
 static char clock_text[64], clock_fmt[64] = "%a %d %b  %I:%M %p";
 static int font_px = 13, bat_pct;
@@ -115,6 +123,13 @@ enum { A_LOGO, A_APP, A_FILE, A_EDIT, A_VIEW, A_WINDOW, A_HELP, A_TRAY, A_NET, A
 typedef struct { int x0, x1, kind, idx; } Area;
 static Area areas[64]; static int nareas;
 static int ptr_x = -1, ptr_in, hover = -1;
+/* hover panel (battery details): its own layer surface under the bar, pointer passes through it */
+static void tip_hide(void);
+static int popup_open;   /* a bar menu/popup (ds-popup window) has focus: no hover panels */
+static int tip_area = -1, tip_kind = -1, tip_x0, tip_x1; static long long tip_due, tip_refresh;
+static struct wl_surface *tip_surf; static struct zwlr_layer_surface_v1 *tip_ls;
+static int tip_configured, tip_w, tip_h, tip_dirty;
+static struct wl_buffer *tip_wb; static void *tip_data; static size_t tip_size; static int tip_busy;
 static double scroll_acc;
 
 /* tray */
@@ -175,10 +190,9 @@ static int text_w(const char *s) {
     while (*s) { const struct fcft_glyph *g = fcft_rasterize_char_utf32(font, utf8_next(&s), FCFT_SUBPIXEL_NONE); if (g) w += g->advance.x; }
     return w;
 }
-static int text(pixman_image_t *dst, int x, const char *s, uint32_t rgb) {
+static int text_at(pixman_image_t *dst, int x, int base, const char *s, uint32_t rgb) {
     pixman_color_t c = col(rgb);
     pixman_image_t *src = pixman_image_create_solid_fill(&c);
-    int base = (BAR_H + font->ascent - font->descent + 1) / 2;
     while (*s) {
         const struct fcft_glyph *g = fcft_rasterize_char_utf32(font, utf8_next(&s), FCFT_SUBPIXEL_NONE);
         if (!g) continue;
@@ -190,6 +204,9 @@ static int text(pixman_image_t *dst, int x, const char *s, uint32_t rgb) {
     }
     pixman_image_unref(src);
     return x;
+}
+static int text(pixman_image_t *dst, int x, const char *s, uint32_t rgb) {
+    return text_at(dst, x, (BAR_H + font->ascent - font->descent + 1) / 2, s, rgb);
 }
 
 static void buf_release(void *d, struct wl_buffer *wb) { (void)wb; ((Buf *)d)->busy = 0; }
@@ -219,8 +236,7 @@ static const char *M_LABEL[] = { "File", "Edit", "View", "Window", "Help" };
 static void add_area(int x0, int x1, int kind, int idx) {
     if (nareas < 64) areas[nareas++] = (Area){ x0, x1, kind, idx };
 }
-static int hoverable(int k) { (void)k; return 1; }   /* every module highlights on hover (2026-11-30) */
-#define HOV(x, w) do { if (hover == nareas - 1) fill(img, (x), 0, (w), BAR_H, C_HOVER); } while (0)
+static int hoverable(int k) { return k <= A_HELP; }
 
 /* module widths and contents; returns width. draw=0 only measures */
 static const char *net_icon(void) { return net == NET_WIFI ? "\U000f05a9" : net == NET_ETH ? "\U000f0200" : "\U000f05aa"; }
@@ -269,17 +285,17 @@ static void draw(void) {
 
     /* right, from the edge inwards */
     x = bar_w;
-    w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); HOV(x, w); text(img, x + 9, clock_text, C_FG);
+    w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); text(img, x + 9, clock_text, C_FG);
     if (bat_cap >= 0) {
         char bt_[32]; bat_text(bt_, sizeof bt_);
-        w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0); HOV(x, w);
+        w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0);
         uint32_t fg = C_FG;
         if (strcmp(bat_status, "Charging") && bat_cap <= 20) { fill(img, x, 0, w, BAR_H, bat_cap <= 10 ? 0xffffff : C_FG); fg = 0; }
         text(img, x + 9, bt_, fg);
     }
-    if (vol >= 0) { const char *s = vol_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_VOL, 0); HOV(x, w); text(img, x + 9, s, muted ? C_GREY : C_FG); }
-    { const char *s = bt_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BT, 0); HOV(x, w); text(img, x + 9, s, bt >= BT_OFF ? C_GREY : C_FG); }
-    { const char *s = net_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_NET, 0); HOV(x, w); text(img, x + 9, s, net >= NET_DOWN ? C_GREY : C_FG); }
+    if (vol >= 0) { const char *s = vol_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_VOL, 0); text(img, x + 9, s, muted ? C_GREY : C_FG); }
+    { const char *s = bt_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BT, 0); text(img, x + 9, s, bt >= BT_OFF ? C_GREY : C_FG); }
+    { const char *s = net_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_NET, 0); text(img, x + 9, s, net >= NET_DOWN ? C_GREY : C_FG); }
     int shown = 0;
     for (int i = 0; i < nitems; i++) if (!items[i]->passive) shown++;
     if (shown) {
@@ -292,7 +308,6 @@ static void draw(void) {
             first = 0; x -= TRAY_ICON;
             int ax0 = x - (TRAY_GAP / 2), ax1 = x + TRAY_ICON + TRAY_GAP / 2;
             add_area(ax0, ax1, A_TRAY, i);
-            HOV(ax0, ax1 - ax0);
             if (it->attention) fill(img, x - 2, yi - 2, TRAY_ICON + 4, TRAY_ICON + 4, C_FG);
             if (it->icon) pixman_image_composite32(PIXMAN_OP_OVER, it->icon, NULL, img, 0, 0, 0, 0, x, yi, TRAY_ICON, TRAY_ICON);
             else { int tw = text_w(it->letter); text(img, x + (TRAY_ICON - tw) / 2, it->letter, it->attention ? 0 : C_FG); }
@@ -487,6 +502,7 @@ static void sink_cb(pa_context *c, const pa_sink_info *i, int eol, void *ud) {
     (void)c; (void)ud;
     if (eol || !i) return;
     int v = (int)((pa_cvolume_avg(&i->volume) * 100.0) / 0x10000 + 0.5);
+    if (i->description) snprintf(sink_desc, sizeof sink_desc, "%s", i->description);
     if (v != vol || i->mute != muted) { vol = v; muted = i->mute; need_draw = 1; }
 }
 static void server_cb(pa_context *c, const pa_server_info *i, void *ud) {
@@ -653,7 +669,12 @@ static void hypr_read(void) {
     char *s = hybuf, *nl;
     while ((nl = strchr(s, '\n'))) {
         *nl = 0;
-        if (!strncmp(s, "activewindow>>", 14)) { char *c = s + 14, *comma = strchr(c, ','); if (comma) *comma = 0; set_app(c); }
+        if (!strncmp(s, "activewindow>>", 14)) {
+            char *c = s + 14, *comma = strchr(c, ','); if (comma) *comma = 0;
+            popup_open = !strcmp(c, "ds-popup");
+            if (popup_open) { tip_hide(); tip_kind = -1; }
+            set_app(c);
+        }
         s = nl + 1;
     }
     hylen = strlen(s); memmove(hybuf, s, hylen);
@@ -967,11 +988,238 @@ static void scroll(int dir) {
         if (areas[i].kind == A_VOL && ptr_x >= areas[i].x0 && ptr_x < areas[i].x1)
             spawn(dir < 0 ? "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+" : "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
 }
+/* ---------------------------------------------------------------- hover panel */
+static int tip_for(int k) { return k >= A_TRAY; }
+static long long sys_ll(const char *name) {
+    char p[300], v[64]; snprintf(p, sizeof p, "%s/%s", bat_dir, name);
+    return read_file(p, v, sizeof v) ? atoll(v) : -1;
+}
+static void fmt_dur(char *o, size_t n, double h) {
+    int m = (int)(h * 60 + 0.5);
+    if (m >= 60) snprintf(o, n, "%d h %02d min", m / 60, m % 60); else snprintf(o, n, "%d min", m);
+}
+#define TIP_ROWS 12
+/* one panel line: label on the left (grey unless it's the title), value on the right; hl = char range shown inverted */
+typedef struct { char lab[64], val[64]; int hl0, hln, dim; } Row;
+static int run_line(const char *cmd, char *out, size_t n) {   /* first line of a command's output */
+    FILE *f = popen(cmd, "r"); if (!f) return 0;
+    int ok = fgets(out, n, f) != NULL; pclose(f);
+    if (ok) out[strcspn(out, "\n")] = 0;
+    return ok && *out;
+}
+#define ROW(L, ...) do { if (r < TIP_ROWS) { rows[r] = (Row){ .hl0 = -1, .dim = 1 }; snprintf(rows[r].lab, 64, "%s", L); snprintf(rows[r].val, 64, __VA_ARGS__); r++; } } while (0)
+static int rows_battery(Row *rows) {   /* one line like waybar's "{capacity}%  ·  {timeTo}" */
+    int r = 0;
+    bat_update();
+    long long en = sys_ll("energy_now"), ef = sys_ll("energy_full"), pw = sys_ll("power_now");
+    if (en < 0) {   /* charge_* batteries */
+        en = sys_ll("charge_now"); ef = sys_ll("charge_full"); pw = sys_ll("current_now");
+    }
+    if (pw < 0) pw = -pw;
+    int chg = !strcmp(bat_status, "Charging"), dis = !strcmp(bat_status, "Discharging");
+    char d[48] = "";
+    if ((dis || chg) && pw > 0 && en >= 0) {
+        double h = dis ? (double)en / pw : ef > en ? (double)(ef - en) / pw : 0;
+        if (h > 0 && h < 48) { fmt_dur(d, sizeof d, h); strcat(d, dis ? " left" : " until full"); }
+    }
+    if (!*d) snprintf(d, sizeof d, "%s", dis ? "calculating…" : chg ? "charging" : !strcmp(bat_status, "Full") ? "full" : "plugged in");
+    char line[64]; snprintf(line, sizeof line, "%d%%  ·  %s", bat_cap, d);
+    ROW(line, "%s", ""); rows[0].dim = 0;
+    return r;
+}
+static void ipv4(char *out, size_t n, char *ifname, size_t in) {
+    struct ifaddrs *ifa, *a; *out = 0; *ifname = 0;
+    if (getifaddrs(&ifa) < 0) return;
+    for (a = ifa; a; a = a->ifa_next)
+        if (a->ifa_addr && a->ifa_addr->sa_family == AF_INET && !(a->ifa_flags & IFF_LOOPBACK) && (a->ifa_flags & IFF_UP)) {
+            inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, out, n);
+            snprintf(ifname, in, "%s", a->ifa_name); break;
+        }
+    freeifaddrs(ifa);
+}
+static int rows_net(Row *rows) {
+    int r = 0; char line[256], ip[64], ifn[32];
+    if (net == NET_OFF) { ROW("Wi-Fi", "Off"); return r; }
+    if (net == NET_DOWN) { ROW("Network", "Not connected"); return r; }
+    if (net == NET_WIFI && run_line("nmcli -t -f IN-USE,SSID,SIGNAL dev wifi list --rescan no 2>/dev/null | grep '^\\*' | head -1", line, sizeof line)) {
+        char *ssid = line + 2, *sig = strrchr(line, ':');
+        if (sig) *sig++ = 0;
+        ROW("Wi-Fi", "%s", ssid);
+        if (sig) ROW("Signal", "%s%%", sig);
+    } else ROW(net == NET_ETH ? "Ethernet" : "Network", "Connected");
+    ipv4(ip, sizeof ip, ifn, sizeof ifn);
+    if (*ip) { ROW("IP address", "%s", ip); ROW("Interface", "%s", ifn); }
+    return r;
+}
+static int rows_bt(Row *rows) {
+    int r = 0;
+    if (bt == BT_NONE) { ROW("Bluetooth", "No adapter"); return r; }
+    if (bt == BT_OFF) { ROW("Bluetooth", "Off"); return r; }
+    ROW("Bluetooth", "On");
+    FILE *f = popen("bluetoothctl devices Connected 2>/dev/null", "r");
+    int any = 0; char line[256];
+    while (f && fgets(line, sizeof line, f)) {   /* "Device AA:BB:.. Name" */
+        line[strcspn(line, "\n")] = 0;
+        if (strncmp(line, "Device ", 7) || strlen(line) < 25) continue;
+        ROW("Connected", "%s", line + 25); any = 1;
+    }
+    if (f) pclose(f);
+    if (!any) ROW("Connected", "No devices");
+    return r;
+}
+static int rows_vol(Row *rows) {
+    int r = 0;
+    ROW("Sound", "%s", muted ? "Muted" : "On");
+    if (vol >= 0) ROW("Volume", "%d%%", vol);
+    if (*sink_desc) ROW("Output", "%.40s", sink_desc);
+    return r;
+}
+static int rows_clock(Row *rows) {   /* month calendar, Sunday first; today drawn inverted */
+    int r = 0;
+    time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+    char title[64]; strftime(title, sizeof title, "%B %Y", &tm);
+    ROW(title, "%s", ""); rows[r - 1].dim = 0;
+    ROW("Su Mo Tu We Th Fr Sa", "%s", "");
+    struct tm f = tm; f.tm_mday = 1; mktime(&f);
+    struct tm l = tm; l.tm_mon++; l.tm_mday = 0; mktime(&l);   /* day 0 of next month = last day */
+    char wk[64] = ""; int col = f.tm_wday, len = 0;
+    for (int c = 0; c < col; c++) len += snprintf(wk + len, sizeof wk - len, "   ");
+    int hl = -1;
+    for (int d = 1; d <= l.tm_mday; d++) {
+        if (d == tm.tm_mday) hl = len;
+        len += snprintf(wk + len, sizeof wk - len, "%2d%s", d, col == 6 ? "" : " ");
+        if (++col == 7 || d == l.tm_mday) {
+            ROW(wk, "%s", ""); rows[r - 1].dim = 0;
+            if (hl >= 0) { rows[r - 1].hl0 = hl; rows[r - 1].hln = 2; }
+            col = 0; len = 0; wk[0] = 0; hl = -1;
+        }
+    }
+    return r;
+}
+static int rows_tray(Row *rows, int idx) {
+    int r = 0;
+    if (idx < 0 || idx >= nitems || !userbus) return 0;
+    Item *it = items[idx]; char *title = NULL;
+    sd_bus_get_property_string(userbus, it->bus, it->path, "org.kde.StatusNotifierItem", "Title", NULL, &title);
+    ROW(title && *title ? title : it->id && *it->id ? it->id : "App", "%s", "");
+    rows[r - 1].dim = 0;
+    free(title);
+    return r;
+}
+static int tip_idx;
+static int tip_rows(Row *rows) {
+    switch (tip_kind) {
+    case A_BAT: return rows_battery(rows);
+    case A_NET: return rows_net(rows);
+    case A_BT: return rows_bt(rows);
+    case A_VOL: return rows_vol(rows);
+    case A_CLOCK: return rows_clock(rows);
+    case A_TRAY: return rows_tray(rows, tip_idx);
+    }
+    return 0;
+}
+static void tip_hide(void);
+static void tip_free_buf(void) {
+    if (tip_wb) { wl_buffer_destroy(tip_wb); munmap(tip_data, tip_size); tip_wb = NULL; }
+}
+static void tip_release(void *d, struct wl_buffer *wb) { (void)d; (void)wb; tip_busy = 0; }
+static const struct wl_buffer_listener tip_buf_lis = { tip_release };
+static void tip_draw(void) {
+    if (!tip_surf || !tip_configured || tip_busy) { tip_dirty = 1; return; }
+    tip_dirty = 0;
+    Row rows[TIP_ROWS];
+    int n = tip_rows(rows);
+    if (!n) { tip_hide(); return; }
+    int lw = 0, vw = 0, sep = n > 1;
+    for (int i = 0; i < n; i++) { int a = text_w(rows[i].lab), b = text_w(rows[i].val); if (a > lw) lw = a; if (b > vw) vw = b; }
+    int pad = 12, lh = font->height + 6, w = pad + lw + (vw ? 28 + vw : 0) + pad, h = pad - 3 + n * lh + (sep ? 4 : 0) + pad - 3;
+    int cw = text_w("0");   /* monospace cell width, for the highlighted calendar day */
+    int left = (tip_x0 + tip_x1) / 2 - w / 2;
+    if (left + w > bar_w - 4) left = bar_w - 4 - w;
+    if (left < 4) left = 4;
+    if (w != tip_w || h != tip_h) {   /* new size: ask for it, draw after the compositor's configure */
+        zwlr_layer_surface_v1_set_size(tip_ls, w, h);
+        zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H + 4, 0, 0, left);
+        tip_w = w; tip_h = h; tip_configured = 0;
+        wl_surface_commit(tip_surf);
+        return;
+    }
+    tip_free_buf();
+    int stride = w * 4; tip_size = (size_t)stride * h;
+    int fd = memfd_create("litebar-tip", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, tip_size) < 0) { if (fd >= 0) close(fd); return; }
+    tip_data = mmap(NULL, tip_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, tip_size);
+    tip_wb = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool); close(fd);
+    wl_buffer_add_listener(tip_wb, &tip_buf_lis, NULL);
+    pixman_image_t *img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, tip_data, stride);
+    fill(img, 0, 0, w, h, 0x4d4d4d);          /* 1 px frame, like waybar's tooltip */
+    fill(img, 1, 1, w - 2, h - 2, 0x000000);
+    int y = pad - 3;
+    for (int i = 0; i < n; i++) {
+        int base = y + (lh + font->ascent - font->descent + 1) / 2;
+        if (rows[i].hl0 >= 0) fill(img, pad + rows[i].hl0 * cw - 2, y + 2, rows[i].hln * cw + 4, lh - 4, C_FG);
+        text_at(img, pad, base, rows[i].lab, i && rows[i].dim ? C_DIM : C_FG);
+        if (rows[i].hl0 >= 0) {   /* redraw the highlighted chars in black on the white block */
+            char tmp[64]; snprintf(tmp, sizeof tmp, "%.*s", rows[i].hln, rows[i].lab + rows[i].hl0);
+            text_at(img, pad + rows[i].hl0 * cw, base, tmp, 0x000000);
+        }
+        if (*rows[i].val) text_at(img, w - pad - text_w(rows[i].val), base, rows[i].val, C_FG);
+        y += lh;
+        if (i == 0 && sep) { fill(img, pad, y + 1, w - 2 * pad, 1, 0x262626); y += 4; }   /* line under the title row */
+    }
+    pixman_image_unref(img);
+    zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H + 4, 0, 0, left);
+    wl_surface_attach(tip_surf, tip_wb, 0, 0);
+    wl_surface_damage_buffer(tip_surf, 0, 0, w, h);
+    wl_surface_commit(tip_surf);
+    tip_busy = 1;
+    tip_refresh = now_ms() + 2000;
+}
+static void tip_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+    (void)d; (void)w; (void)h;
+    zwlr_layer_surface_v1_ack_configure(l, serial);
+    tip_configured = 1; tip_dirty = 1;
+}
+static void tip_closed(void *d, struct zwlr_layer_surface_v1 *l) { (void)d; (void)l; tip_hide(); }
+static const struct zwlr_layer_surface_v1_listener tip_lis = { tip_configure, tip_closed };
+static void tip_show(void) {
+    if (tip_surf) { tip_dirty = 1; return; }
+    tip_surf = wl_compositor_create_surface(comp);
+    struct wl_region *none = wl_compositor_create_region(comp);   /* empty input region: clicks/hover go through */
+    wl_surface_set_input_region(tip_surf, none); wl_region_destroy(none);
+    tip_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, tip_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "litebar-tip");
+    zwlr_layer_surface_v1_add_listener(tip_ls, &tip_lis, NULL);
+    zwlr_layer_surface_v1_set_anchor(tip_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_exclusive_zone(tip_ls, -1);
+    zwlr_layer_surface_v1_set_size(tip_ls, 1, 1);
+    tip_w = tip_h = 1; tip_configured = 0; tip_busy = 0; tip_refresh = now_ms() + 2000;
+    wl_surface_commit(tip_surf);
+}
+static void tip_hide(void) {
+    tip_due = 0;
+    if (!tip_surf) return;
+    zwlr_layer_surface_v1_destroy(tip_ls); wl_surface_destroy(tip_surf);
+    tip_ls = NULL; tip_surf = NULL; tip_configured = 0; tip_busy = 0; tip_dirty = 0;
+    tip_free_buf();
+}
+static void update_tip(void) {
+    int t = -1, k = -1;
+    if (ptr_in && !popup_open && menu_fd < 0) for (int i = 0; i < nareas; i++)
+        if (ptr_x >= areas[i].x0 && ptr_x < areas[i].x1 && tip_for(areas[i].kind)) { t = i; k = areas[i].kind; }
+    if (k == tip_kind && (t < 0 || (areas[t].x0 == tip_x0 && areas[t].x1 == tip_x1))) return;
+    tip_hide();
+    tip_area = t; tip_kind = k; tip_idx = t >= 0 ? areas[t].idx : -1;
+    if (t >= 0) { tip_x0 = areas[t].x0; tip_x1 = areas[t].x1; tip_due = now_ms() + TIP_DELAY; }
+}
+
 static void update_hover(void) {
     int h = -1;
     if (ptr_in) for (int i = 0; i < nareas; i++)
         if (hoverable(areas[i].kind) && ptr_x >= areas[i].x0 && ptr_x < areas[i].x1) h = i;
     if (h != hover) { hover = h; need_draw = 1; }
+    update_tip();
 }
 
 /* ---------------------------------------------------------------- wayland */
@@ -989,7 +1237,7 @@ static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
     (void)d; (void)p; (void)serial; (void)t;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) click(button);
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) { tip_hide(); tip_kind = -1; click(button); }
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)d; (void)p; (void)t;
@@ -1049,7 +1297,7 @@ static void surf_create(void) {
 static void surf_destroy(void) {
     if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
     if (surf) wl_surface_destroy(surf);
-    lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1;
+    lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1; tip_hide(); tip_kind = -1;
 }
 
 /* ---------------------------------------------------------------- main loop (libpulse's loop, our poll) */
@@ -1085,6 +1333,9 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (hy_retry_at) to = min_to(to, hy_retry_at > now ? (int)(hy_retry_at - now) : 0);
     if (pa_retry_at) to = min_to(to, pa_retry_at > now ? (int)(pa_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
+    if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);
+    if (tip_surf) to = min_to(to, tip_refresh > now ? (int)(tip_refresh - now) : 0);
+    if (tip_dirty && tip_configured && !tip_busy) to = min_to(to, 0);
 
     int r = poll(f, n, to);
     if (r < 0) { wl_display_cancel_read(dpy); return errno == EINTR ? 0 : -1; }
@@ -1112,6 +1363,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (now >= next_clock) clock_update();
     if (now >= next_bat) { bat_update(); next_bat = now + 5000; }
     if (hy_retry_at && now >= hy_retry_at) { hy_retry_at = 0; hypr_init(); }
+    if (tip_due && now >= tip_due) { tip_due = 0; tip_show(); }
+    if (tip_surf && now >= tip_refresh) tip_dirty = 1;
 
     int pr = 0;
     for (unsigned long i = 0; i < nfds; i++) { ufds[i].revents = f[i].revents; if (f[i].revents) pr++; }
@@ -1172,6 +1425,7 @@ int main(void) {
         if (bt_dirty && sysbus) bt_query();
         if (surf_closed) { surf_closed = 0; surf_destroy(); if (visible) surf_create(); }
         if (need_draw) { update_hover(); draw(); }
+        if (tip_dirty && tip_configured && !tip_busy) tip_draw();
         if (pa_mainloop_iterate(pml, 1, NULL) < 0) { fprintf(stderr, "litebar: main loop failed\n"); return 1; }
     }
 }
