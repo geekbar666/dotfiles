@@ -294,6 +294,14 @@ enum { K_NONE = -1, K_ESC = 27, K_ENTER = 13, K_TAB = 9, K_BS = 127,
        K_UP = 0x110000, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_DEL, K_PGUP, K_PGDN, K_MOUSE, K_RESIZE, K_JOB };
 static int m_btn, m_x, m_y, m_press;   /* last mouse event: SGR button code, 0-based cell, 1 = press/motion, 0 = release */
 
+/* image overlay (2026-11-30): a sixel string drawn at cell (lt_ov_y, lt_ov_x) at the end of every frame, inside the
+ * same synchronized update, so it never flickers and disappears as soon as it is unset (the next frame repaints the
+ * cells under it). Used by system-prefs for the Wallpaper preview. */
+static const char *lt_ov; static int lt_ov_y, lt_ov_x;
+static void tui_cellpx(int *cw, int *ch) {   /* size of one cell in pixels (foot reports it), 9x20 if unknown */
+    struct winsize ws; *cw = 9; *ch = 20;
+    if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && ws.ws_xpixel && ws.ws_ypixel) { *cw = ws.ws_xpixel / ws.ws_col; *ch = ws.ws_ypixel / ws.ws_row; }
+}
 static void tui_size(void) {
     struct winsize ws;
     int h = 24, w = 80;
@@ -405,6 +413,7 @@ static void render(int halves) {   /* halves = revealed half-rows (2*H = everyth
         }
     }
     sputs(&b, "\033[0m");
+    if (lt_ov && halves >= 2 * H) { sprintf_(&b, "\033[%d;%dH", lt_ov_y + 1, lt_ov_x + 1); sputs(&b, lt_ov); }
     if (cur_y >= 0 && halves >= 2 * H) sprintf_(&b, "\033[%d;%dH\033[?25h", cur_y + 1, cur_x + 1);
     else sputs(&b, "\033[?25l");
     sputs(&b, "\033[?2026l");

@@ -423,8 +423,37 @@ static void about(int x, int wd, int top, int hgt) {
     L("Computer", host); L("System", osn); L("Kernel", u.release); L("Processor", cpu); L("Memory", mem); L("Battery", bat); L("Uptime", up);
     for (int i = 0; i < n && i < hgt / 2; i++) { putn(top + i * 2, x + 1, lines[i][0], A_GREY, wd - 1); putn(top + i * 2 + 1, x + 1, lines[i][1], A_BOLD, wd - 1); }
 }
+/* Wallpaper preview (2026-11-30): a thumbnail of the highlighted wallpaper (level 2) or the current one (level 1),
+ * as a sixel image made and cached by ~/.local/bin/wall-thumb, drawn by lt.h's overlay at the end of each frame. */
+static char *wall_six, wall_key[2300];
+static int wall_preview(Item *it, int x, int wd, int top, int hgt) {
+    char name[300] = "";
+    if (level == 2) { if (curs[2] < it->nopts) snapf(name, sizeof name, "%s", it->opts[curs[2]]); }
+    else { Val v; if (value_of(it, &v)) snapf(name, sizeof name, "%s", v.s); }
+    int cw, ch; tui_cellpx(&cw, &ch);
+    int wpx = (wd - 2) * cw, hpx = wpx * 9 / 16, irows = (hpx + ch - 1) / ch;
+    if (!name[0] || irows + 4 > hgt) return 0;
+    char path[2048], key[2300]; snapf(path, sizeof path, "%s/%s", WALLS, name);
+    snapf(key, sizeof key, "%s %dx%d", path, wpx, hpx);
+    if (strcmp(key, wall_key)) {   /* new picture or size: ask wall-thumb (cached after the first time) */
+        free(wall_six); wall_six = NULL; snapf(wall_key, sizeof wall_key, "%s", key);
+        char ws[16], hs[16]; snapf(ws, sizeof ws, "%d", wpx); snapf(hs, sizeof hs, "%d", hpx);
+        int rc; char *out = RUN(0, 10000, &rc, "wall-thumb", path, ws, hs);
+        if (out && rc == 0) wall_six = slurp(trim(out));
+        free(out);
+    }
+    int y = top + 1;
+    if (wall_six) { lt_ov = wall_six; lt_ov_y = y; lt_ov_x = x + 1; }
+    y += irows + 1;
+    putn(y++, x + 1, name, A_BOLD, wd - 1);
+    Val v;
+    if (level == 2 && value_of(it, &v)) { char l[300]; snapf(l, sizeof l, "now  %s", v.s); putn(++y, x + 1, l, A_GREY, wd - 1); }
+    else if (level == 1) putn(++y, x + 1, "Enter to choose another", A_GREY, wd - 1);
+    return 1;
+}
 static void preview_item(int x, int wd, int top, int hgt) {
     Item *it = item(); if (!it) return;
+    if (it->gid == G_WALL && level >= 1 && wall_preview(it, x, wd, top, hgt)) return;
     if (level == 1 && (it->type == T_BOOL || it->type == T_ENUM || it->type == T_INT || it->type == T_FLOAT)) {
         int n = value_rows(it), idx = 0;
         for (int i = 0; i < n; i++) if (starts(rows[i].txt, "›")) idx = i;
@@ -478,7 +507,7 @@ static void draw_help(void) {
     for (int i = 0; i < nh; i++) { char k[64]; fit(k, sizeof k, HELPK[i][0], 16); put(y0 + 2 + i, x0 + 3, k, A_BOLD); put(y0 + 2 + i, x0 + 19, HELPK[i][1], A_GREY); }
 }
 static void draw(void) {
-    clr();
+    clr(); lt_ov = NULL;
     if (H < 10 || W < 50) { put(0, 0, "window too small", 0); flush(); return; }
     frame(NULL, NULL);
     const char *hint = " h/l move  ⏎ pick  ~ help  q quit ";
