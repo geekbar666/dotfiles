@@ -1,5 +1,5 @@
 diff --git a/main.js b/main.js
-index 8011164..d02f8da 100644
+index 8011164..7e1db4b 100644
 --- a/main.js
 +++ b/main.js
 @@ -104,6 +104,19 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -
@@ -22,7 +22,7 @@ index 8011164..d02f8da 100644
    } else {
      // Linux (X11): use xdotool
      try {
-@@ -129,7 +142,40 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -
+@@ -129,7 +142,42 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -
  }
  
  // ---- IPC: renderer reports whip tip hit ---------------------
@@ -44,6 +44,8 @@ index 8011164..d02f8da 100644
 +    steps.push([mods, key]);
 +  }
 +  steps.push(['', 'Return']);
++  // interrupt first: Esc stops Claude Code's current turn (Ctrl+C is avoided on purpose: twice in a row quits it)
++  steps.unshift(['', 'Escape']);
 +  const next = () => {
 +    const s = steps.shift(); if (!s) return;
 +    execFile('hyprctl', ['dispatch', `hl.dsp.send_shortcut({ mods = '${s[0]}', key = '${s[1]}', window = 'address:${address}' })`], next);
@@ -64,7 +66,7 @@ index 8011164..d02f8da 100644
    sendWhipMessage();
  });
  
-@@ -170,9 +216,9 @@ function createWindow() {
+@@ -170,9 +218,9 @@ function createWindow() {
      { label: 'Quit (or press Escape)', click: () => app.quit() },
    ]));
  
