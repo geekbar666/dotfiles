@@ -223,10 +223,18 @@ static int cmd_watch(const char *title) {
     }
 }
 
+/* dsh close: close every bar popup (litebar calls this for clicks on the desktop or the bar, 2026-11-30) */
+static int cmd_close(void) {
+    static Clients cs; get_clients(&cs);
+    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup")) close_popup(cs.c[i].addr, 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | cursor | activeclass\n", stderr); return 2; }
+    if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | close | cursor | activeclass\n", stderr); return 2; }
     if (!strcmp(argv[1], "popup")) return cmd_popup(argc - 2, argv + 2);
     if (!strcmp(argv[1], "watch") && argc > 2) return cmd_watch(argv[2]);
+    if (!strcmp(argv[1], "close")) return cmd_close();
     if (!strcmp(argv[1], "slideup") && argc > 2) return cmd_slideup(argv[2]);
     if (!strcmp(argv[1], "cursor")) { int x, y; unsetenv("DS_CURSOR"); cursorpos(&x, &y); printf("%d,%d\n", x, y); return 0; }
     if (!strcmp(argv[1], "activeclass")) {

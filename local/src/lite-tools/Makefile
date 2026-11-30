@@ -5,7 +5,7 @@ DEST ?= $(HOME)/.local/bin
 
 all: $(BIN)
 # litebar: the top bar (waybar replacement, 2026-11-30). libpulse is declared in the source, so no -dev package for it.
-PROTO = proto/wlr-layer-shell-unstable-v1.c proto/xdg-shell.c proto/cursor-shape-v1.c proto/tablet-unstable-v2.c
+PROTO = proto/wlr-layer-shell-unstable-v1.c proto/xdg-shell.c proto/cursor-shape-v1.c proto/tablet-unstable-v2.c proto/viewporter.c
 proto/%.h: proto/%.xml
 	wayland-scanner client-header $< $@
 proto/%.c: proto/%.xml

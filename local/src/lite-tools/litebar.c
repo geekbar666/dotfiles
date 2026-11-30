@@ -48,9 +48,10 @@
 #include <wayland-client.h>
 #include "proto/wlr-layer-shell-unstable-v1.h"
 #include "proto/cursor-shape-v1.h"
+#include "proto/viewporter.h"
 
 /* ---------------------------------------------------------------- look (from style.css) */
-#define BAR_H     26
+#define BAR_H     24   /* was 26; 24 = 2 rows of the 12px ASCII wallpaper grid (2026-11-30) */
 #define FONT      "JetBrainsMono Nerd Font:pixelsize=%d:style=Medium"
 #define C_FG      0xe6e6e6
 #define C_GREY    0x4d4d4d
@@ -100,6 +101,16 @@ static struct zwlr_layer_shell_v1 *lshell;
 static struct wl_seat *seat;
 static struct wl_pointer *ptr;
 static struct wp_cursor_shape_manager_v1 *cshape_mgr;
+static struct wp_viewporter *vporter;
+/* desktop click catcher (2026-11-30): an invisible full-screen layer surface on the BOTTOM layer, i.e. above
+ * the wallpaper but below every window, so it only gets clicks on the empty desktop. A click there closes an
+ * open bar popup (the popup watcher in dsh only sees clicks that focus another window). 1x1 transparent buffer
+ * stretched by wp_viewporter: no full-screen buffer in RAM. */
+static struct wl_surface *desk_surf;
+static struct zwlr_layer_surface_v1 *desk_ls;
+static struct wp_viewport *desk_vp;
+static struct wl_buffer *desk_buf;
+static int ptr_on_desk, desk_closed;
 static struct wp_cursor_shape_device_v1 *cshape;
 static struct wl_surface *surf;
 static struct zwlr_layer_surface_v1 *lsurf;
@@ -1004,8 +1015,24 @@ static void tray_click(int idx, uint32_t button) {
 }
 
 /* ---------------------------------------------------------------- clicks */
+static void close_popups(void) { if (popup_open) spawn("dsh close"); }
 static void click(uint32_t button) {
     int L = button == 0x110, R = button == 0x111;
+    /* clicks that open a popup leave it to dsh (it toggles/replaces); every other click on the bar,
+     * including empty bar space, closes an open popup (2026-11-30) */
+    int opens = 0;
+    for (int i = 0; i < nareas; i++) {
+        if (ptr_x < areas[i].x0 || ptr_x >= areas[i].x1) continue;
+        switch (areas[i].kind) {
+        case A_LOGO: case A_APP: case A_FILE: case A_EDIT: case A_VIEW: case A_WINDOW: case A_HELP:
+            opens = L || (areas[i].kind == A_LOGO && R); break;
+        case A_NET: case A_VOL: opens = L; break;
+        case A_BT: case A_BAT: case A_CLOCK: case A_BELL: opens = L; break;
+        case A_TRAY: opens = 1; break;   /* activate or its menu: an app window/menu takes focus anyway */
+        }
+        break;
+    }
+    if (!opens) close_popups();
     for (int i = 0; i < nareas; i++) {
         Area *a = &areas[i];
         if (ptr_x < a->x0 || ptr_x >= a->x1) continue;
@@ -1728,6 +1755,8 @@ static void update_hover(void) {
 static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)p;
     if (cshape) wp_cursor_shape_device_v1_set_shape(cshape, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    if (s && s == desk_surf) { ptr_on_desk = 1; ptr_on_np = 0; return; }
+    ptr_on_desk = 0;
     if (s && s == np_surf) { ptr_on_np = 1; np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
     ptr_on_np = 0;
     ptr_in = 1; ptr_x = wl_fixed_to_int(x);
@@ -1735,23 +1764,26 @@ static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_su
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
     (void)d; (void)p; (void)serial;
+    if (s && s == desk_surf) { ptr_on_desk = 0; return; }
     if (ptr_on_np || (s && s == np_surf)) { ptr_on_np = 0; np_pointer(0, 0, 0); return; }
     ptr_in = 0; update_hover();
 }
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)p; (void)t;
+    if (ptr_on_desk) return;
     if (ptr_on_np) { np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
     ptr_x = wl_fixed_to_int(x); update_hover();
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
     (void)d; (void)p; (void)serial; (void)t;
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+    if (ptr_on_desk) { close_popups(); return; }
     if (ptr_on_np) { np_click(button); return; }
     tip_hide(); tip_kind = -1; click(button);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)d; (void)p; (void)t;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || ptr_on_desk) return;
     scroll_acc += wl_fixed_to_double(v);
     while (scroll_acc <= -10) { scroll(-1); scroll_acc += 10; }
     while (scroll_acc >= 10) { scroll(1); scroll_acc -= 10; }
@@ -1779,6 +1811,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wl_shm_interface.name)) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) lshell = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
     else if (!strcmp(iface, wl_seat_interface.name) && !seat) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 7 ? ver : 7); wl_seat_add_listener(seat, &seat_lis, NULL); }
+    else if (!strcmp(iface, wp_viewporter_interface.name)) vporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
     else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name)) cshape_mgr = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
@@ -1808,6 +1841,41 @@ static void surf_destroy(void) {
     if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
     if (surf) wl_surface_destroy(surf);
     lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1; tip_hide(); tip_kind = -1;
+}
+
+static void desk_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+    (void)d;
+    zwlr_layer_surface_v1_ack_configure(l, serial);
+    if (!desk_buf) {
+        int fd = memfd_create("litebar-desk", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, 4) < 0) { if (fd >= 0) close(fd); return; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 4);   /* one fully transparent pixel */
+        desk_buf = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool); close(fd);
+    }
+    wl_surface_attach(desk_surf, desk_buf, 0, 0);
+    wp_viewport_set_destination(desk_vp, w, h);
+    wl_surface_damage_buffer(desk_surf, 0, 0, 1, 1);
+    wl_surface_commit(desk_surf);
+}
+static void desk_ls_closed(void *d, struct zwlr_layer_surface_v1 *l) { (void)d; (void)l; desk_closed = 1; }
+static const struct zwlr_layer_surface_v1_listener desk_lis = { desk_configure, desk_ls_closed };
+static void desk_create(void) {
+    if (!vporter || !lshell) return;
+    desk_surf = wl_compositor_create_surface(comp);
+    desk_vp = wp_viewporter_get_viewport(vporter, desk_surf);
+    desk_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, desk_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, "desktop-clicks");
+    zwlr_layer_surface_v1_add_listener(desk_ls, &desk_lis, NULL);
+    zwlr_layer_surface_v1_set_anchor(desk_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(desk_ls, -1);   /* whole screen, ignore the bar's reserved strip */
+    wl_surface_commit(desk_surf);
+}
+static void desk_destroy(void) {
+    if (desk_ls) zwlr_layer_surface_v1_destroy(desk_ls);
+    if (desk_vp) wp_viewport_destroy(desk_vp);
+    if (desk_surf) wl_surface_destroy(desk_surf);
+    desk_ls = NULL; desk_vp = NULL; desk_surf = NULL; ptr_on_desk = 0;
 }
 
 /* ---------------------------------------------------------------- main loop (libpulse's loop, our poll) */
@@ -1909,6 +1977,7 @@ int main(void) {
     if (!comp || !shm || !lshell) { fprintf(stderr, "litebar: compositor lacks layer-shell\n"); return 1; }
     if (cshape_mgr && ptr && !cshape) cshape = wp_cursor_shape_manager_v1_get_pointer(cshape_mgr, ptr);
     surf_create();
+    desk_create();
 
     if (sd_bus_open_system(&sysbus) >= 0) {
         sd_bus_match_signal(sysbus, NULL, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
@@ -1949,6 +2018,7 @@ int main(void) {
         if (net_dirty && sysbus) net_query();
         if (bt_dirty && sysbus) bt_query();
         if (surf_closed) { surf_closed = 0; surf_destroy(); if (visible) surf_create(); }
+        if (desk_closed) { desk_closed = 0; desk_destroy(); desk_create(); }
         if (need_draw) { update_hover(); draw(); }
         if (tip_dirty && tip_configured && !tip_busy) tip_draw();
         if (np_dirty && np_configured && !np_busy) np_draw();
