@@ -219,7 +219,8 @@ static const char *M_LABEL[] = { "File", "Edit", "View", "Window", "Help" };
 static void add_area(int x0, int x1, int kind, int idx) {
     if (nareas < 64) areas[nareas++] = (Area){ x0, x1, kind, idx };
 }
-static int hoverable(int k) { return k <= A_HELP; }
+static int hoverable(int k) { (void)k; return 1; }   /* every module highlights on hover (2026-11-30) */
+#define HOV(x, w) do { if (hover == nareas - 1) fill(img, (x), 0, (w), BAR_H, C_HOVER); } while (0)
 
 /* module widths and contents; returns width. draw=0 only measures */
 static const char *net_icon(void) { return net == NET_WIFI ? "\U000f05a9" : net == NET_ETH ? "\U000f0200" : "\U000f05aa"; }
@@ -268,17 +269,17 @@ static void draw(void) {
 
     /* right, from the edge inwards */
     x = bar_w;
-    w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); text(img, x + 9, clock_text, C_FG);
+    w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); HOV(x, w); text(img, x + 9, clock_text, C_FG);
     if (bat_cap >= 0) {
         char bt_[32]; bat_text(bt_, sizeof bt_);
-        w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0);
+        w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0); HOV(x, w);
         uint32_t fg = C_FG;
         if (strcmp(bat_status, "Charging") && bat_cap <= 20) { fill(img, x, 0, w, BAR_H, bat_cap <= 10 ? 0xffffff : C_FG); fg = 0; }
         text(img, x + 9, bt_, fg);
     }
-    if (vol >= 0) { const char *s = vol_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_VOL, 0); text(img, x + 9, s, muted ? C_GREY : C_FG); }
-    { const char *s = bt_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BT, 0); text(img, x + 9, s, bt >= BT_OFF ? C_GREY : C_FG); }
-    { const char *s = net_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_NET, 0); text(img, x + 9, s, net >= NET_DOWN ? C_GREY : C_FG); }
+    if (vol >= 0) { const char *s = vol_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_VOL, 0); HOV(x, w); text(img, x + 9, s, muted ? C_GREY : C_FG); }
+    { const char *s = bt_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BT, 0); HOV(x, w); text(img, x + 9, s, bt >= BT_OFF ? C_GREY : C_FG); }
+    { const char *s = net_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_NET, 0); HOV(x, w); text(img, x + 9, s, net >= NET_DOWN ? C_GREY : C_FG); }
     int shown = 0;
     for (int i = 0; i < nitems; i++) if (!items[i]->passive) shown++;
     if (shown) {
@@ -291,6 +292,7 @@ static void draw(void) {
             first = 0; x -= TRAY_ICON;
             int ax0 = x - (TRAY_GAP / 2), ax1 = x + TRAY_ICON + TRAY_GAP / 2;
             add_area(ax0, ax1, A_TRAY, i);
+            HOV(ax0, ax1 - ax0);
             if (it->attention) fill(img, x - 2, yi - 2, TRAY_ICON + 4, TRAY_ICON + 4, C_FG);
             if (it->icon) pixman_image_composite32(PIXMAN_OP_OVER, it->icon, NULL, img, 0, 0, 0, 0, x, yi, TRAY_ICON, TRAY_ICON);
             else { int tw = text_w(it->letter); text(img, x + (TRAY_ICON - tw) / 2, it->letter, it->attention ? 0 : C_FG); }
