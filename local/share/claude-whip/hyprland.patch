@@ -79,7 +79,7 @@ index 8011164..7e1db4b 100644
  
  app.whenReady().then(createWindow);
 diff --git a/renderer.js b/renderer.js
-index 0ab11a3..2f3888d 100644
+index 0ab11a3..5302ae0 100644
 --- a/renderer.js
 +++ b/renderer.js
 @@ -91,14 +91,14 @@ async function refreshTargetWindows() {
@@ -105,4 +105,4 @@ index 0ab11a3..2f3888d 100644
  loop();
 +
 +// Escape also quits from inside the overlay (Electron's global shortcut may not work on Wayland) - 2026-11-30
-+window.addEventListener('keydown', e => { if (e.key === 'Escape') window.close(); });
++window.addEventListener('keydown', e => { if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); window.close(); } });

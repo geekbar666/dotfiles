@@ -128,6 +128,7 @@ hl.bind(mainMod .. " + period", hl.dsp.exec_cmd("ds emoji"))
 hl.bind(mainMod .. " + SPACE",  hl.dsp.exec_cmd("ds bar-toggle"))   -- hide / show the top bar
 hl.bind(mainMod .. " + SHIFT + SPACE", hl.dsp.exec_cmd("ds launcher"))
 hl.bind("ALT + TAB",            hl.dsp.exec_cmd("ds switcher"))
+hl.bind(mainMod .. " + TAB",       hl.dsp.exec_cmd("/home/ethan/.local/bin/claudewhip"))   -- toggle the claude-whip overlay (2026-11-30); Tab also puts it away
 hl.bind("CTRL + ALT + W",       hl.dsp.exec_cmd("ds wallpapers"))
 hl.bind("Print",                hl.dsp.exec_cmd("ds screenshot"))
 hl.bind(mainMod .. " + L",      hl.dsp.exec_cmd("ds lock"))
