@@ -21,3 +21,6 @@ install: all
 clean:
 	rm -f $(BIN)
 .PHONY: all install clean
+# hover panel previews as PNGs (not installed): ./tip-preview DIR
+tip-preview: tip-preview.c litebar.c $(PROTO) $(PROTO:.c=.h)
+	$(CC) $(CFLAGS) -o $@ tip-preview.c $(PROTO) $$(pkg-config --cflags --libs wayland-client fcft pixman-1 libsystemd libpng) -l:libpulse.so.0

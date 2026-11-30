@@ -1069,25 +1069,27 @@ static long long sys_ll(const char *name) {
 }
 static void fmt_dur(char *o, size_t n, double h) {
     int m = (int)(h * 60 + 0.5);
-    if (m >= 60) snprintf(o, n, "%d h %02d min", m / 60, m % 60); else snprintf(o, n, "%d min", m);
+    if (m >= 60) snprintf(o, n, m % 60 ? "%d h %d min" : "%d h", m / 60, m % 60); else snprintf(o, n, "%d min", m);
 }
 #define TIP_ROWS 12
 /* one panel line: label on the left (grey unless it's the title), value on the right; hl = char range shown inverted */
-/* hover panels look like the TUIs (2026-11-30): grey box frame on a character grid, title in the top border,
- * a line or two inside, only what matters. hl = char range drawn inverted (today in the calendar). */
-typedef struct { char lab[64]; int hl0, hln, dim; } Row;
-static char tip_title[64];
+/* hover panels (2026-11-30, v3): a small card. Thin grey frame on the edges, a bold header row (name left,
+ * key value right in grey), details below. hl = char range drawn inverted (today in the calendar). */
+typedef struct { char lab[96], val[64]; int hl0, hln, dim, bold; } Row;
 static int run_line(const char *cmd, char *out, size_t n) {   /* first line of a command's output */
     FILE *f = popen(cmd, "r"); if (!f) return 0;
     int ok = fgets(out, n, f) != NULL; pclose(f);
     if (ok) out[strcspn(out, "\n")] = 0;
     return ok && *out;
 }
-#define LINE(...) do { if (r < TIP_ROWS) { rows[r] = (Row){ .hl0 = -1 }; snprintf(rows[r].lab, 64, __VA_ARGS__); r++; } } while (0)
+#define LINE(...) do { if (r < TIP_ROWS) { rows[r] = (Row){ .hl0 = -1 }; snprintf(rows[r].lab, 96, __VA_ARGS__); r++; } } while (0)
+#define HEAD(name, ...) do { if (r < TIP_ROWS) { rows[r] = (Row){ .hl0 = -1, .bold = 1 }; snprintf(rows[r].lab, 96, "%s", name); snprintf(rows[r].val, 64, __VA_ARGS__); r++; } } while (0)
+static const char *app_label(const char *a) {   /* notify-send / ds msg have no app name worth showing */
+    return !a || !*a || !strcmp(a, "notify-send") ? "System" : a;
+}
 static int rows_battery(Row *rows) {
     int r = 0;
     bat_update();
-    snprintf(tip_title, sizeof tip_title, "Battery");
     long long en = sys_ll("energy_now"), ef = sys_ll("energy_full"), pw = sys_ll("power_now");
     if (en < 0) { en = sys_ll("charge_now"); ef = sys_ll("charge_full"); pw = sys_ll("current_now"); }
     if (pw < 0) pw = -pw;
@@ -1098,26 +1100,29 @@ static int rows_battery(Row *rows) {
         char t[32];
         if (h > 0 && h < 48) { fmt_dur(t, sizeof t, h); snprintf(d, sizeof d, dis ? "%s left" : "full in %s", t); }
     }
-    if (!*d) snprintf(d, sizeof d, "%s", dis ? "calculating…" : chg ? "charging" : !strcmp(bat_status, "Full") ? "full" : "plugged in");
-    LINE("%d%%  ·  %s", bat_cap, d);
+    if (!*d) snprintf(d, sizeof d, "%s", dis ? "calculating…" : chg ? "charging" : !strcmp(bat_status, "Full") ? "fully charged" : "plugged in");
+    HEAD("Battery", "%d%%", bat_cap);
+    LINE("%s", d);
     return r;
 }
 static int rows_net(Row *rows) {
     int r = 0; char line[256];
-    snprintf(tip_title, sizeof tip_title, net == NET_ETH ? "Ethernet" : "Wi-Fi");
-    if (net == NET_OFF) { LINE("off"); return r; }
-    if (net == NET_DOWN) { LINE("not connected"); return r; }
+    const char *t = net == NET_ETH ? "Ethernet" : "Wi-Fi";
+    if (net == NET_OFF) { HEAD(t, "off"); return r; }
+    if (net == NET_DOWN) { HEAD(t, "off"); LINE("not connected"); return r; }
     if (net == NET_WIFI && run_line("nmcli -t -f IN-USE,SSID,SIGNAL dev wifi list --rescan no 2>/dev/null | grep '^\\*' | head -1", line, sizeof line)) {
         char *ssid = line + 2, *sig = strrchr(line, ':');
-        if (sig) { *sig++ = 0; LINE("%s  ·  %s%%", ssid, sig); } else LINE("%s", ssid);
-    } else LINE("connected");
+        if (sig) *sig++ = 0;
+        HEAD(t, "%s", sig ? strcat(sig, "%") : "");
+        LINE("%s", ssid);
+    } else { HEAD(t, "on"); LINE("connected"); }
     return r;
 }
 static int rows_bt(Row *rows) {
     int r = 0;
-    snprintf(tip_title, sizeof tip_title, "Bluetooth");
-    if (bt == BT_NONE) { LINE("no adapter"); return r; }
-    if (bt == BT_OFF) { LINE("off"); return r; }
+    if (bt == BT_NONE) { HEAD("Bluetooth", "none"); return r; }
+    if (bt == BT_OFF) { HEAD("Bluetooth", "off"); return r; }
+    HEAD("Bluetooth", "on");
     FILE *f = popen("bluetoothctl devices Connected 2>/dev/null", "r");
     char line[256];
     while (f && fgets(line, sizeof line, f)) {   /* "Device AA:BB:CC:DD:EE:FF Name" */
@@ -1125,19 +1130,19 @@ static int rows_bt(Row *rows) {
         if (!strncmp(line, "Device ", 7) && strlen(line) > 25) LINE("%s", line + 25);
     }
     if (f) pclose(f);
-    if (!r) LINE("on, nothing connected");
+    if (r == 1) { LINE("nothing connected"); rows[r - 1].dim = 1; }
     return r;
 }
 static int rows_vol(Row *rows) {
     int r = 0;
-    snprintf(tip_title, sizeof tip_title, "Sound");
-    if (muted) LINE("muted"); else if (vol >= 0) LINE("%d%%", vol);
+    if (muted) HEAD("Sound", "muted"); else HEAD("Sound", "%d%%", vol < 0 ? 0 : vol);
     return r;
 }
 static int rows_clock(Row *rows) {   /* month calendar, Sunday first; today inverted */
     int r = 0;
     time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
-    strftime(tip_title, sizeof tip_title, "%B %Y", &tm);
+    char mon[32], yr[8]; strftime(mon, sizeof mon, "%B", &tm); strftime(yr, sizeof yr, "%Y", &tm);
+    HEAD(mon, "%s", yr);
     LINE("Su Mo Tu We Th Fr Sa"); rows[r - 1].dim = 1;
     struct tm f = tm; f.tm_mday = 1; mktime(&f);
     struct tm l = tm; l.tm_mon++; l.tm_mday = 0; mktime(&l);   /* day 0 of next month = last day */
@@ -1156,17 +1161,16 @@ static int rows_clock(Row *rows) {   /* month calendar, Sunday first; today inve
 }
 static int rows_tray(Row *rows, int idx) {
     int r = 0;
-    tip_title[0] = 0;
     if (idx < 0 || idx >= nitems || !userbus) return 0;
     Item *it = items[idx]; char *title = NULL;
     sd_bus_get_property_string(userbus, it->bus, it->path, "org.kde.StatusNotifierItem", "Title", NULL, &title);
-    LINE("%s", title && *title ? title : it->id && *it->id ? it->id : "App");
+    HEAD(title && *title ? title : it->id && *it->id ? it->id : "App", "%s", "");
     free(title);
     return r;
 }
+static int u8cols(const char *s) { int n = 0; for (; *s; s++) if (((unsigned char)*s & 0xC0) != 0x80) n++; return n; }
 static void cut_cols(char *o, size_t n, const char *s, int w) {   /* s cut to w columns, ending in … if longer */
-    int total = 0; for (const char *p = s; *p; p++) if (((unsigned char)*p & 0xC0) != 0x80) total++;
-    int keep = total <= w ? total : w - 1, c = 0; size_t k = 0;
+    int total = u8cols(s), keep = total <= w ? total : w - 1, c = 0; size_t k = 0;
     for (const char *p = s; *p && c < keep; c++) {
         int len = 1; while ((((unsigned char)p[len]) & 0xC0) == 0x80) len++;
         if (k + len + 4 >= n) break;
@@ -1175,26 +1179,25 @@ static void cut_cols(char *o, size_t n, const char *s, int w) {   /* s cut to w 
     if (total > w && k + 4 < n) { memcpy(o + k, "…", 3); k += 3; }
     o[k] = 0;
 }
-static int rows_bell(Row *rows) {   /* newest notification: app · time, summary, body */
+static int rows_bell(Row *rows) {   /* newest notification: app + time, summary, body */
     int r = 0;
-    snprintf(tip_title, sizeof tip_title, "Notifications");
     FILE *f = fopen(notif_path, "r"); char line[4096], last[4096] = "";
     while (f && fgets(line, sizeof line, f)) if (line[0] != '\n') snprintf(last, sizeof last, "%s", line);
     if (f) fclose(f);
-    if (!*last) { LINE("nothing new"); return r; }
+    if (!*last) { HEAD("Notifications", "%s", ""); LINE("nothing new"); rows[r - 1].dim = 1; return r; }
     last[strcspn(last, "\n")] = 0;
     char *q = last, *t = strsep(&q, "\t"), *app = strsep(&q, "\t"), *sum = strsep(&q, "\t"), *body = q ? q : "";
-    time_t tt = atoll(t), now = time(NULL); struct tm a; localtime_r(&tt, &a);
-    char hm[32], ago[32]; strftime(hm, sizeof hm, "%I:%M %p", &a); if (hm[0] == '0') memmove(hm, hm + 1, strlen(hm));
-    long d = (long)(now - tt);
-    if (d < 60) snprintf(ago, sizeof ago, "now"); else if (d < 3600) snprintf(ago, sizeof ago, "%ld min ago", d / 60);
-    else if (d < 86400) snprintf(ago, sizeof ago, "%ld h ago", d / 3600); else strftime(ago, sizeof ago, "%a %d %b", &a);
-    char c[64];
-    cut_cols(c, sizeof c, app && *app ? app : "notification", 20);
-    LINE("%s  ·  %s, %s", c, hm, ago); rows[r - 1].dim = 1;
-    if (sum && *sum) { cut_cols(c, sizeof c, sum, 44); LINE("%s", c); }
-    if (*body) { cut_cols(c, sizeof c, body, 44); LINE("%s", c); rows[r - 1].dim = 1; }
-    if (notif_unread > 1) { LINE("+ %d more unread", notif_unread - 1); rows[r - 1].dim = 1; }
+    time_t tt = atoll(t), now = time(NULL); struct tm a, b; localtime_r(&tt, &a); localtime_r(&now, &b);
+    char when[32];
+    if (now - tt < 60) snprintf(when, sizeof when, "now");
+    else if (a.tm_yday == b.tm_yday && a.tm_year == b.tm_year) { strftime(when, sizeof when, "%I:%M %p", &a); if (when[0] == '0') memmove(when, when + 1, strlen(when)); }
+    else strftime(when, sizeof when, "%a %d %b", &a);
+    char c[96];
+    cut_cols(c, sizeof c, app_label(app), 24);
+    HEAD(c, "%s", when);
+    if (sum && *sum) { cut_cols(c, sizeof c, sum, 40); LINE("%s", c); }
+    if (*body) { cut_cols(c, sizeof c, body, 40); LINE("%s", c); rows[r - 1].dim = 1; }
+    if (notif_unread > 1) { LINE("%d more unread", notif_unread - 1); rows[r - 1].dim = 1; }
     return r;
 }
 static int tip_idx;
@@ -1210,23 +1213,53 @@ static int tip_rows(Row *rows) {
     }
     return 0;
 }
-static int u8cols(const char *s) { int n = 0; for (; *s; s++) if (((unsigned char)*s & 0xC0) != 0x80) n++; return n; }
 static void tip_hide(void);
 static void tip_free_buf(void) {
     if (tip_wb) { wl_buffer_destroy(tip_wb); munmap(tip_data, tip_size); tip_wb = NULL; }
 }
 static void tip_release(void *d, struct wl_buffer *wb) { (void)d; (void)wb; tip_busy = 0; }
 static const struct wl_buffer_listener tip_buf_lis = { tip_release };
+/* panel size: frame on the edges, one cell of padding left/right, a few px top/bottom, min 24 columns */
+#define TIP_VPAD 5
+static struct fcft_font *font_bold;
+static int tip_cw(void) { return text_w("0"); }
+static int tip_lh(void) { return font->height + 5; }
+static void tip_layout(Row *rows, int n, int *ow, int *oh) {
+    int cols = 24;
+    for (int i = 0; i < n; i++) { int c = u8cols(rows[i].lab) + (*rows[i].val ? u8cols(rows[i].val) + 3 : 0) + 2; if (c > cols) cols = c; }
+    *ow = cols * tip_cw() + 2; *oh = n * tip_lh() + 2 * TIP_VPAD + 2;
+}
+static void tip_render(pixman_image_t *img, Row *rows, int n, int w, int h) {
+    int cw = tip_cw(), lh = tip_lh();
+    if (!font_bold) {
+        char nm[128]; snprintf(nm, sizeof nm, "JetBrainsMono Nerd Font:pixelsize=%d:style=Bold", font_px);
+        const char *names[] = { nm };
+        font_bold = fcft_from_name(1, names, NULL);
+    }
+    fill(img, 0, 0, w, h, C_DIM);                 /* 1 px frame */
+    fill(img, 1, 1, w - 2, h - 2, 0x000000);
+    int tb = (lh + font->ascent - font->descent + 1) / 2;   /* baseline inside a row */
+    for (int i = 0; i < n; i++) {
+        int y = 1 + TIP_VPAD + i * lh, base = y + tb, x = 1 + cw;
+        if (rows[i].hl0 >= 0) fill(img, x + rows[i].hl0 * cw - 1, y + 1, rows[i].hln * cw + 2, lh - 2, C_FG);
+        struct fcft_font *save = font;
+        if (rows[i].bold && font_bold) font = font_bold;
+        text_at(img, x, base, rows[i].lab, rows[i].dim ? C_DIM : C_FG);
+        font = save;
+        if (*rows[i].val) text_at(img, w - 1 - cw - text_w(rows[i].val), base, rows[i].val, C_DIM);
+        if (rows[i].hl0 >= 0) {   /* the highlighted chars in black on the white block */
+            char tmp[64]; snprintf(tmp, sizeof tmp, "%.*s", rows[i].hln, rows[i].lab + rows[i].hl0);
+            text_at(img, x + rows[i].hl0 * cw, base, tmp, 0x000000);
+        }
+    }
+}
 static void tip_draw(void) {
     if (!tip_surf || !tip_configured || tip_busy) { tip_dirty = 1; return; }
     tip_dirty = 0;
     Row rows[TIP_ROWS];
     int n = tip_rows(rows);
     if (!n) { tip_hide(); return; }
-    /* frame on the panel's own edges (no space outside it, 2026-11-30); one cell of padding inside, left and right */
-    int cw = text_w("0"), lh = font->height + 4, cols = u8cols(tip_title) + 4;
-    for (int i = 0; i < n; i++) { int c = u8cols(rows[i].lab) + 2; if (c > cols) cols = c; }
-    int w = cols * cw + 2, h = (n + 1) * lh + 1;
+    int w, h; tip_layout(rows, n, &w, &h);
     int left = (tip_x0 + tip_x1) / 2 - w / 2;
     if (left + w > bar_w) left = bar_w - w;
     if (left < 0) left = 0;
@@ -1247,26 +1280,7 @@ static void tip_draw(void) {
     wl_shm_pool_destroy(pool); close(fd);
     wl_buffer_add_listener(tip_wb, &tip_buf_lis, NULL);
     pixman_image_t *img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, tip_data, stride);
-    fill(img, 0, 0, w, h, 0x000000);
-    /* box frame through the middle of the edge cells, like ┌─┐ │ └─┘ in foot */
-    int fx0 = 0, fx1 = w - 1, fy0 = lh / 2, fy1 = h - 1;
-    fill(img, fx0, fy0, fx1 - fx0 + 1, 1, C_DIM); fill(img, fx0, fy1, fx1 - fx0 + 1, 1, C_DIM);
-    fill(img, fx0, fy0, 1, fy1 - fy0 + 1, C_DIM); fill(img, fx1, fy0, 1, fy1 - fy0 + 1, C_DIM);
-    int tb = (lh + font->ascent - font->descent + 1) / 2;   /* baseline inside a row */
-    if (*tip_title) {   /* " Title " over the top border, from column 1 */
-        char t[80]; snprintf(t, sizeof t, " %s ", tip_title);
-        fill(img, 1 + cw, 0, text_w(t), lh, 0x000000);
-        text_at(img, 1 + cw, tb, t, C_FG);
-    }
-    for (int i = 0; i < n; i++) {
-        int y = (i + 1) * lh, base = y + tb, x = 1 + cw;
-        if (rows[i].hl0 >= 0) fill(img, x + rows[i].hl0 * cw, y, rows[i].hln * cw, lh, C_FG);
-        text_at(img, x, base, rows[i].lab, rows[i].dim ? C_DIM : C_FG);
-        if (rows[i].hl0 >= 0) {   /* the highlighted chars in black on the white block */
-            char tmp[64]; snprintf(tmp, sizeof tmp, "%.*s", rows[i].hln, rows[i].lab + rows[i].hl0);
-            text_at(img, x + rows[i].hl0 * cw, base, tmp, 0x000000);
-        }
-    }
+    tip_render(img, rows, n, w, h);
     pixman_image_unref(img);
     zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, left);
     wl_surface_attach(tip_surf, tip_wb, 0, 0);
