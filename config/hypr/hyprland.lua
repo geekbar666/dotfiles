@@ -146,6 +146,7 @@ hl.window_rule({ name = "lite-popup", match = { class = "^ds-popup$" }, float = 
 hl.window_rule({ name = "run-popup", match = { class = "^ds-popup$", title = "^ds:run-tui$" }, animation = "popin 85%" })   -- Super+R Run box opens in the middle: pop in from the centre instead of sliding from the top (2026-11-30)
 hl.window_rule({ name = "file-picker", match = { class = "^file-picker$" }, float = true })   -- yazi as a file picker (telegram-tui's + button); size from foot -W
 hl.window_rule({ name = "colour-picker", match = { class = "^(zenity|org.gnome.Zenity)$" }, float = true })   -- lite-theme pick (System Preferences › Appearance), 2026-11-30
+hl.window_rule({ name = "claude-whip", match = { class = "^claude-whip$" }, float = true, move = "0 0", size = "1920 1080", pin = true, border_size = 0, no_shadow = true, no_blur = true, rounding = 0, no_anim = true })   -- ~/claude-whip overlay: full screen, above everything (2026-11-30)
 
 -- Lid closed = screen off, opened = on (2026-11-30). Normally the laptop suspends anyway; when litebar keeps it
 -- awake (Spotify on Bluetooth headphones) this makes sure the screen still turns off. Undo: delete these two lines.

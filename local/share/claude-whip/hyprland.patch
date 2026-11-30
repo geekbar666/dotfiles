@@ -1,0 +1,106 @@
+diff --git a/main.js b/main.js
+index 8011164..d02f8da 100644
+--- a/main.js
++++ b/main.js
+@@ -104,6 +104,19 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -
+     } catch (e) {
+       console.warn('Window detection failed:', e.message);
+     }
++  } else if (process.env.HYPRLAND_INSTANCE_SIGNATURE) {
++    // Linux (Hyprland, 2026-11-30): Claude Code terminals = foot windows on a visible workspace whose title starts
++    // with Claude Code's status symbol (✳ idle, ◐◓◑◒ / ✻ ✶ ✢ · while working). Never a plain shell.
++    try {
++      const mons = JSON.parse(execSync('hyprctl monitors -j', { timeout: 1000 }).toString());
++      const visible = new Set(mons.map(m => m.activeWorkspace.id));
++      const clients = JSON.parse(execSync('hyprctl clients -j', { timeout: 1000 }).toString());
++      targetWindows = clients.filter(c => /^(foot|footclient)$/.test(c.class) && visible.has(c.workspace.id) && !c.hidden &&
++                                          /^[✳◐-◓✻✶✢·⠂⠐⠒]/.test(c.title))
++        .map(c => ({ title: c.title, address: c.address, x: c.at[0], y: c.at[1], width: c.size[0], height: c.size[1] }));
++    } catch (e) {
++      console.warn('hyprctl failed:', e.message);
++    }
+   } else {
+     // Linux (X11): use xdotool
+     try {
+@@ -129,7 +142,40 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -
+ }
+ 
+ // ---- IPC: renderer reports whip tip hit ---------------------
+-ipcMain.on('whip-hit', () => {
++// Hyprland: type the message straight into the Claude Code terminal that was hit (send_shortcut = keys to that
++// window without focusing it), then Enter. At most one message every 3 s.
++const KEYS = { ' ': 'space', '!': ['SHIFT', '1'], '?': ['SHIFT', 'slash'], "'": 'apostrophe', ',': 'comma', '.': 'period',
++               ':': ['SHIFT', 'semicolon'], '%': ['SHIFT', '5'], '-': 'minus' };
++let lastTyped = 0;
++function typeInto(address, text) {
++  const { execFile } = require('child_process');
++  const steps = [];
++  for (const ch of text) {
++    let mods = '', key;
++    if (/[a-z0-9]/.test(ch)) key = ch;
++    else if (/[A-Z]/.test(ch)) { mods = 'SHIFT'; key = ch.toLowerCase(); }
++    else if (KEYS[ch]) { const k = KEYS[ch]; if (Array.isArray(k)) [mods, key] = k; else key = k; }
++    else continue;
++    steps.push([mods, key]);
++  }
++  steps.push(['', 'Return']);
++  const next = () => {
++    const s = steps.shift(); if (!s) return;
++    execFile('hyprctl', ['dispatch', `hl.dsp.send_shortcut({ mods = '${s[0]}', key = '${s[1]}', window = 'address:${address}' })`], next);
++  };
++  next();
++}
++
++ipcMain.on('whip-hit', (_e, address) => {
++  if (address && process.env.HYPRLAND_INSTANCE_SIGNATURE) {
++    const now = Date.now();
++    if (now - lastTyped < 3000) return;
++    lastTyped = now;
++    const msg = MESSAGES[Math.floor(Math.random() * MESSAGES.length)];
++    console.log('Whip hit! typing:', msg);
++    typeInto(address, msg);
++    return;
++  }
+   sendWhipMessage();
+ });
+ 
+@@ -170,9 +216,9 @@ function createWindow() {
+     { label: 'Quit (or press Escape)', click: () => app.quit() },
+   ]));
+ 
+-  // Find windows on start and refresh every 5s
++  // Find windows on start and refresh (every 1 s with Hyprland: cheap, and windows move)
+   findTargetWindows();
+-  setInterval(findTargetWindows, 5000);
++  setInterval(findTargetWindows, process.env.HYPRLAND_INSTANCE_SIGNATURE ? 1000 : 5000);
+ }
+ 
+ app.whenReady().then(createWindow);
+diff --git a/renderer.js b/renderer.js
+index 0ab11a3..2f3888d 100644
+--- a/renderer.js
++++ b/renderer.js
+@@ -91,14 +91,14 @@ async function refreshTargetWindows() {
+   targetWindows = await ipcRenderer.invoke('get-target-windows');
+ }
+ refreshTargetWindows();
+-setInterval(refreshTargetWindows, 5000);
++setInterval(refreshTargetWindows, 1000);
+ 
+ function checkWindowHit(tipX, tipY) {
+   for (const w of targetWindows) {
+     if (tipX >= w.x && tipX <= w.x + w.width &&
+         tipY >= w.y && tipY <= w.y + w.height) {
+       console.log('HIT:', w.title);
+-      ipcRenderer.send('whip-hit');
++      ipcRenderer.send('whip-hit', w.address);
+       return true;
+     }
+   }
+@@ -345,3 +345,6 @@ function loop() {
+ }
+ 
+ loop();
++
++// Escape also quits from inside the overlay (Electron's global shortcut may not work on Wayland) - 2026-11-30
++window.addEventListener('keydown', e => { if (e.key === 'Escape') window.close(); });
