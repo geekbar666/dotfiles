@@ -1,0 +1,1117 @@
+/* litebar: the lite desktop's top bar, a small C replacement for waybar (2026-11-30).
+ * Same layout, colours, font and clicks as ~/.config/waybar (config.jsonc + style.css), no tooltips.
+ *   left : logo · app name · File Edit View Window Help      right: tray · wifi · bluetooth · sound · battery · clock
+ * Libraries: wayland-client + wlr-layer-shell, fcft + pixman (shared with the foot server), sd-bus (libsystemd),
+ * libpulse (volume, declared by hand below, no -dev package needed), libpng (tray icons from the icon theme).
+ * Tray: own StatusNotifierWatcher + host. Icons as raw pixels (Electron apps) or PNG from the theme; SVG-only icons
+ * show the app's first letter (no SVG library on purpose). Right-click menus open in menu-tui, like File/Edit.
+ * Layer namespace is "waybar" so dsh (popup placement) and Hyprland layer rules keep working.
+ * SIGUSR1 = show/hide (ds bar-toggle). */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <dirent.h>
+
+#include <fcft/fcft.h>
+#include <pixman.h>
+#include <png.h>
+#include <systemd/sd-bus.h>
+#include <wayland-client.h>
+#include "proto/wlr-layer-shell-unstable-v1.h"
+#include "proto/cursor-shape-v1.h"
+
+/* ---------------------------------------------------------------- look (from style.css) */
+#define BAR_H     26
+#define FONT      "JetBrainsMono Nerd Font:pixelsize=13:style=Medium"
+#define C_FG      0xe6e6e6
+#define C_GREY    0x4d4d4d
+#define C_HOVER   0x1a1a1a
+#define TRAY_ICON 15
+#define TRAY_GAP  8
+
+/* ---------------------------------------------------------------- libpulse (hand-declared, stable ABI) */
+typedef struct pa_mainloop pa_mainloop;
+typedef struct pa_mainloop_api pa_mainloop_api;
+typedef struct pa_context pa_context;
+typedef struct pa_operation pa_operation;
+typedef struct { int format; uint32_t rate; uint8_t channels; } pa_sample_spec;
+typedef struct { uint8_t channels; int map[32]; } pa_channel_map;
+typedef struct { uint8_t channels; uint32_t values[32]; } pa_cvolume;
+typedef struct { const char *name; uint32_t index; const char *description; pa_sample_spec sample_spec;
+                 pa_channel_map channel_map; uint32_t owner_module; pa_cvolume volume; int mute; } pa_sink_info;
+typedef struct { const char *user_name, *host_name, *server_version, *server_name; pa_sample_spec sample_spec;
+                 const char *default_sink_name; } pa_server_info;
+typedef int (*pa_poll_func)(struct pollfd *, unsigned long, int, void *);
+pa_mainloop *pa_mainloop_new(void);
+pa_mainloop_api *pa_mainloop_get_api(pa_mainloop *);
+void pa_mainloop_set_poll_func(pa_mainloop *, pa_poll_func, void *);
+int pa_mainloop_iterate(pa_mainloop *, int, int *);
+pa_context *pa_context_new(pa_mainloop_api *, const char *);
+int pa_context_connect(pa_context *, const char *, int, const void *);
+void pa_context_disconnect(pa_context *);
+void pa_context_unref(pa_context *);
+void pa_context_set_state_callback(pa_context *, void (*)(pa_context *, void *), void *);
+int pa_context_get_state(const pa_context *);
+void pa_context_set_subscribe_callback(pa_context *, void (*)(pa_context *, int, uint32_t, void *), void *);
+pa_operation *pa_context_subscribe(pa_context *, int, void (*)(pa_context *, int, void *), void *);
+pa_operation *pa_context_get_server_info(pa_context *, void (*)(pa_context *, const pa_server_info *, void *), void *);
+pa_operation *pa_context_get_sink_info_by_name(pa_context *, const char *,
+                                               void (*)(pa_context *, const pa_sink_info *, int, void *), void *);
+void pa_operation_unref(pa_operation *);
+uint32_t pa_cvolume_avg(const pa_cvolume *);
+enum { PA_READY = 4, PA_FAILED = 5, PA_TERMINATED = 6 };
+
+/* ---------------------------------------------------------------- state */
+static struct wl_display *dpy;
+static struct wl_compositor *comp;
+static struct wl_shm *shm;
+static struct zwlr_layer_shell_v1 *lshell;
+static struct wl_seat *seat;
+static struct wl_pointer *ptr;
+static struct wp_cursor_shape_manager_v1 *cshape_mgr;
+static struct wp_cursor_shape_device_v1 *cshape;
+static struct wl_surface *surf;
+static struct zwlr_layer_surface_v1 *lsurf;
+static int bar_w, configured, visible = 1, need_draw = 1;
+static struct fcft_font *font;
+
+typedef struct { struct wl_buffer *wb; pixman_image_t *img; void *data; size_t size; int w, busy; } Buf;
+static Buf bufs[2];
+
+static sd_bus *sysbus, *userbus;
+static pa_mainloop *pml;
+static pa_context *pctx;
+static int pa_dirty, sigfd = -1, hyfd = -1;
+static long long pa_retry_at, hy_retry_at, next_clock, next_bat;
+
+/* what the bar shows */
+static char appname[128];
+static enum { NET_WIFI, NET_ETH, NET_DOWN, NET_OFF } net = NET_DOWN;
+static enum { BT_ON, BT_CONN, BT_OFF, BT_NONE } bt = BT_NONE;
+static int vol = -1, muted;
+static int bat_cap = -1; static char bat_status[32];
+static char clock_text[64];
+static int net_dirty = 1, bt_dirty = 1;
+
+/* clickable areas from the last draw */
+enum { A_LOGO, A_APP, A_FILE, A_EDIT, A_VIEW, A_WINDOW, A_HELP, A_TRAY, A_NET, A_BT, A_VOL, A_BAT, A_CLOCK };
+typedef struct { int x0, x1, kind, idx; } Area;
+static Area areas[64]; static int nareas;
+static int ptr_x = -1, ptr_in, hover = -1;
+static double scroll_acc;
+
+/* tray */
+typedef struct {
+    char *bus, *path, *sender, *id;
+    char *menu; int item_is_menu, passive, attention;
+    pixman_image_t *icon; char letter[8];
+    sd_bus_slot *sig;
+} Item;
+static Item *items[32]; static int nitems;
+
+/* tray menu in flight */
+static int menu_fd = -1; static pid_t menu_pid; static char menu_out[1024]; static int menu_len;
+typedef struct { char *label; int id; } MEntry;
+static MEntry ments[64]; static int nments; static char *menu_bus, *menu_path;
+
+static long long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static char *xstrdup(const char *s) { return strdup(s ? s : ""); }
+
+/* ---------------------------------------------------------------- spawning */
+static void child_reset(void) {
+    sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK, &s, NULL);
+    signal(SIGPIPE, SIG_DFL); signal(SIGCHLD, SIG_DFL);
+    setsid();
+}
+static void spawn(const char *cmd) {
+    pid_t p = fork();
+    if (p == 0) {
+        child_reset();
+        if (fork() == 0) {
+            int fd = open("/dev/null", O_RDWR); dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
+            execl("/bin/sh", "sh", "-c", cmd, (char *)NULL); _exit(127);
+        }
+        _exit(0);
+    }
+    if (p > 0) waitpid(p, NULL, 0);
+}
+
+/* ---------------------------------------------------------------- drawing */
+static pixman_color_t col(uint32_t rgb) {
+    return (pixman_color_t){ ((rgb >> 16) & 0xff) * 0x101, ((rgb >> 8) & 0xff) * 0x101, (rgb & 0xff) * 0x101, 0xffff };
+}
+static void fill(pixman_image_t *dst, int x, int y, int w, int h, uint32_t rgb) {
+    pixman_color_t c = col(rgb);
+    pixman_box32_t b = { x, y, x + w, y + h };
+    pixman_image_fill_boxes(PIXMAN_OP_SRC, dst, &c, 1, &b);
+}
+static int utf8_next(const char **s) {
+    const unsigned char *p = (const unsigned char *)*s; int c = *p, n = 0;
+    if (c < 0x80) n = 0; else if ((c & 0xe0) == 0xc0) { c &= 0x1f; n = 1; }
+    else if ((c & 0xf0) == 0xe0) { c &= 0x0f; n = 2; } else { c &= 0x07; n = 3; }
+    p++;
+    for (int i = 0; i < n && (*p & 0xc0) == 0x80; i++, p++) c = (c << 6) | (*p & 0x3f);
+    *s = (const char *)p; return c;
+}
+static int text_w(const char *s) {
+    int w = 0;
+    while (*s) { const struct fcft_glyph *g = fcft_rasterize_char_utf32(font, utf8_next(&s), FCFT_SUBPIXEL_NONE); if (g) w += g->advance.x; }
+    return w;
+}
+static int text(pixman_image_t *dst, int x, const char *s, uint32_t rgb) {
+    pixman_color_t c = col(rgb);
+    pixman_image_t *src = pixman_image_create_solid_fill(&c);
+    int base = (BAR_H + font->ascent - font->descent + 1) / 2;
+    while (*s) {
+        const struct fcft_glyph *g = fcft_rasterize_char_utf32(font, utf8_next(&s), FCFT_SUBPIXEL_NONE);
+        if (!g) continue;
+        if (g->is_color_glyph)
+            pixman_image_composite32(PIXMAN_OP_OVER, g->pix, NULL, dst, 0, 0, 0, 0, x + g->x, base - g->y, g->width, g->height);
+        else
+            pixman_image_composite32(PIXMAN_OP_OVER, src, g->pix, dst, 0, 0, 0, 0, x + g->x, base - g->y, g->width, g->height);
+        x += g->advance.x;
+    }
+    pixman_image_unref(src);
+    return x;
+}
+
+static void buf_release(void *d, struct wl_buffer *wb) { (void)wb; ((Buf *)d)->busy = 0; }
+static const struct wl_buffer_listener buf_lis = { buf_release };
+static Buf *get_buf(int w) {
+    for (int i = 0; i < 2; i++) {
+        Buf *b = &bufs[i];
+        if (b->busy) continue;
+        if (b->wb && b->w == w) return b;
+        if (b->wb) { wl_buffer_destroy(b->wb); pixman_image_unref(b->img); munmap(b->data, b->size); b->wb = NULL; }
+        int stride = w * 4; b->size = (size_t)stride * BAR_H; b->w = w;
+        int fd = memfd_create("litebar", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, b->size) < 0) { perror("memfd"); exit(1); }
+        b->data = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, b->size);
+        b->wb = wl_shm_pool_create_buffer(pool, 0, w, BAR_H, stride, WL_SHM_FORMAT_XRGB8888);
+        wl_shm_pool_destroy(pool); close(fd);
+        wl_buffer_add_listener(b->wb, &buf_lis, b);
+        b->img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, BAR_H, b->data, stride);
+        return b;
+    }
+    return NULL;
+}
+
+static const char *M_LABEL[] = { "File", "Edit", "View", "Window", "Help" };
+
+static void add_area(int x0, int x1, int kind, int idx) {
+    if (nareas < 64) areas[nareas++] = (Area){ x0, x1, kind, idx };
+}
+static int hoverable(int k) { return k <= A_HELP; }
+
+/* module widths and contents; returns width. draw=0 only measures */
+static const char *net_icon(void) { return net == NET_WIFI ? "\U000f05a9" : net == NET_ETH ? "\U000f0200" : "\U000f05aa"; }
+static const char *bt_icon(void) { return bt == BT_CONN ? "\U000f00b1" : bt == BT_ON ? "\U000f00af" : "\U000f00b2"; }
+static const char *vol_icon(void) {
+    if (muted) return "\U000f075f";
+    static const char *ic[] = { "\U000f057f", "\U000f0580", "\U000f057e" };
+    int i = vol / (100 / 3); if (i > 2) i = 2; if (i < 0) i = 0; return ic[i];
+}
+static void bat_text(char *out, size_t n) {
+    static const char *ic[] = { "", "", "", "", "" };
+    int i = bat_cap / 20; if (i > 4) i = 4; if (i < 0) i = 0;
+    int chg = !strcmp(bat_status, "Charging") || !strcmp(bat_status, "Not charging");
+    snprintf(out, n, "%s%s", ic[i], chg ? " " : "");
+}
+
+static void draw(void) {
+    if (!configured || !surf || !bar_w) return;
+    Buf *b = get_buf(bar_w);
+    if (!b) { need_draw = 1; return; }   /* both busy: try again on release */
+    need_draw = 0;
+    pixman_image_t *img = b->img;
+    fill(img, 0, 0, bar_w, BAR_H, 0x000000);
+    nareas = 0;
+
+    /* left */
+    int x = 0, w;
+    const char *logo = "";
+    w = 12 + text_w(logo) + 12;
+    add_area(x, x + w, A_LOGO, 0);
+    if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_HOVER);
+    text(img, x + 12, logo, C_FG); x += w;
+    if (*appname) {
+        w = 4 + text_w(appname) + 10;
+        add_area(x, x + w, A_APP, 0);
+        if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_HOVER);
+        text(img, x + 4, appname, C_FG); x += w;
+    }
+    for (int i = 0; i < 5; i++) {
+        w = 8 + text_w(M_LABEL[i]) + 8;
+        add_area(x, x + w, A_FILE + i, 0);
+        if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_HOVER);
+        text(img, x + 8, M_LABEL[i], C_FG); x += w;
+    }
+
+    /* right, from the edge inwards */
+    x = bar_w;
+    w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); text(img, x + 9, clock_text, C_FG);
+    if (bat_cap >= 0) {
+        char bt_[32]; bat_text(bt_, sizeof bt_);
+        w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0);
+        uint32_t fg = C_FG;
+        if (strcmp(bat_status, "Charging") && bat_cap <= 20) { fill(img, x, 0, w, BAR_H, bat_cap <= 10 ? 0xffffff : C_FG); fg = 0; }
+        text(img, x + 9, bt_, fg);
+    }
+    if (vol >= 0) { const char *s = vol_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_VOL, 0); text(img, x + 9, s, muted ? C_GREY : C_FG); }
+    { const char *s = bt_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BT, 0); text(img, x + 9, s, bt >= BT_OFF ? C_GREY : C_FG); }
+    { const char *s = net_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_NET, 0); text(img, x + 9, s, net >= NET_DOWN ? C_GREY : C_FG); }
+    int shown = 0;
+    for (int i = 0; i < nitems; i++) if (!items[i]->passive) shown++;
+    if (shown) {
+        x -= 9;
+        int yi = (BAR_H - TRAY_ICON) / 2, first = 1;
+        for (int i = nitems - 1; i >= 0; i--) {
+            Item *it = items[i];
+            if (it->passive) continue;
+            if (!first) x -= TRAY_GAP;
+            first = 0; x -= TRAY_ICON;
+            int ax0 = x - (TRAY_GAP / 2), ax1 = x + TRAY_ICON + TRAY_GAP / 2;
+            add_area(ax0, ax1, A_TRAY, i);
+            if (it->attention) fill(img, x - 2, yi - 2, TRAY_ICON + 4, TRAY_ICON + 4, C_FG);
+            if (it->icon) pixman_image_composite32(PIXMAN_OP_OVER, it->icon, NULL, img, 0, 0, 0, 0, x, yi, TRAY_ICON, TRAY_ICON);
+            else { int tw = text_w(it->letter); text(img, x + (TRAY_ICON - tw) / 2, it->letter, it->attention ? 0 : C_FG); }
+        }
+        x -= 9;
+    }
+
+    wl_surface_attach(surf, b->wb, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, bar_w, BAR_H);
+    wl_surface_commit(surf);
+    b->busy = 1;
+}
+
+/* ---------------------------------------------------------------- tray icons */
+static pixman_image_t *scale_icon(uint32_t *argb, int sw, int sh) {
+    pixman_image_t *src = pixman_image_create_bits(PIXMAN_a8r8g8b8, sw, sh, argb, sw * 4);
+    pixman_image_t *dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, TRAY_ICON, TRAY_ICON, NULL, TRAY_ICON * 4);
+    int big = sw > sh ? sw : sh;
+    double f = (double)big / TRAY_ICON;   /* source pixels per output pixel */
+    int dw = (int)(sw / f + 0.5), dh = (int)(sh / f + 0.5);
+    if (f != 1.0) {
+        pixman_transform_t t;
+        pixman_transform_init_scale(&t, pixman_double_to_fixed(f), pixman_double_to_fixed(f));
+        pixman_image_set_transform(src, &t);
+        int n; pixman_fixed_t *p = pixman_filter_create_separable_convolution(&n,
+            pixman_double_to_fixed(f > 1 ? f : 1), pixman_double_to_fixed(f > 1 ? f : 1),
+            PIXMAN_KERNEL_LINEAR, PIXMAN_KERNEL_LINEAR, PIXMAN_KERNEL_BOX, PIXMAN_KERNEL_BOX, 4, 4);
+        pixman_image_set_filter(src, PIXMAN_FILTER_SEPARABLE_CONVOLUTION, p, n);
+        free(p);
+    }
+    pixman_image_composite32(PIXMAN_OP_SRC, src, NULL, dst, 0, 0, 0, 0, (TRAY_ICON - dw) / 2, (TRAY_ICON - dh) / 2, dw, dh);
+    pixman_image_unref(src);
+    return dst;
+}
+static void premul(uint32_t *px, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t p = px[i], a = p >> 24;
+        if (a == 255) continue;
+        uint32_t r = ((p >> 16) & 0xff) * a / 255, g = ((p >> 8) & 0xff) * a / 255, b = (p & 0xff) * a / 255;
+        px[i] = a << 24 | r << 16 | g << 8 | b;
+    }
+}
+static pixman_image_t *load_png(const char *path) {
+    png_image im; memset(&im, 0, sizeof im); im.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_file(&im, path)) return NULL;
+    im.format = PNG_FORMAT_BGRA;   /* = native a8r8g8b8 on little endian */
+    uint32_t *px = malloc(PNG_IMAGE_SIZE(im));
+    if (!px || !png_image_finish_read(&im, NULL, px, 0, NULL)) { free(px); png_image_free(&im); return NULL; }
+    premul(px, (size_t)im.width * im.height);
+    pixman_image_t *r = scale_icon(px, im.width, im.height);
+    free(px);
+    return r;
+}
+static int exists(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode); }
+/* find a PNG for an icon name: IconThemePath (recursively), the themes, pixmaps. Smallest size >= 16 wins. */
+static int find_in_dir(const char *dir, const char *name, char *out, size_t n, int depth) {
+    char p[1024]; snprintf(p, sizeof p, "%s/%s.png", dir, name);
+    if (exists(p)) { snprintf(out, n, "%s", p); return 1; }
+    if (depth <= 0) return 0;
+    DIR *d = opendir(dir); if (!d) return 0;
+    struct dirent *e; int found = 0;
+    while (!found && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st; if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) found = find_in_dir(p, name, out, n, depth - 1);
+    }
+    closedir(d);
+    return found;
+}
+static int find_icon(const char *name, const char *theme_path, char *out, size_t n) {
+    if (!name || !*name) return 0;
+    if (name[0] == '/') { if (strstr(name, ".png") && exists(name)) { snprintf(out, n, "%s", name); return 1; } return 0; }
+    if (theme_path && *theme_path && find_in_dir(theme_path, name, out, n, 4)) return 1;
+    const char *home = getenv("HOME");
+    char roots[4][512];
+    snprintf(roots[0], 512, "%s/.local/share/icons", home);
+    snprintf(roots[1], 512, "/usr/share/icons");
+    snprintf(roots[2], 512, "%s/.local/share/flatpak/exports/share/icons", home);
+    snprintf(roots[3], 512, "/var/lib/flatpak/exports/share/icons");
+    static const char *themes[] = { "Adwaita", "hicolor" };
+    static const char *sizes[] = { "16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128", "256x256", "512x512" };
+    static const char *cats[] = { "apps", "status", "panel", "devices", "legacy", "actions" };
+    char p[1024];
+    for (int s = 0; s < 9; s++) for (int r = 0; r < 4; r++) for (int t = 0; t < 2; t++) for (int c = 0; c < 6; c++) {
+        snprintf(p, sizeof p, "%s/%s/%s/%s/%s.png", roots[r], themes[t], sizes[s], cats[c], name);
+        if (exists(p)) { snprintf(out, n, "%s", p); return 1; }
+    }
+    snprintf(p, sizeof p, "/usr/share/pixmaps/%s.png", name);
+    if (exists(p)) { snprintf(out, n, "%s", p); return 1; }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- sd-bus helpers */
+typedef int (*prop_fn)(sd_bus_message *m, const char *key, const char *sig, void *ud);
+static int each_prop(sd_bus_message *m, prop_fn fn, void *ud) {
+    int r = sd_bus_message_enter_container(m, 'a', "{sv}");
+    if (r < 0) return r;
+    while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+        const char *k, *sig;
+        if (sd_bus_message_read(m, "s", &k) < 0) return -1;
+        if (sd_bus_message_peek_type(m, NULL, &sig) < 0) return -1;
+        if (!fn(m, k, sig, ud)) { if (sd_bus_message_skip(m, "v") < 0) return -1; }
+        sd_bus_message_exit_container(m);
+    }
+    sd_bus_message_exit_container(m);
+    return 0;
+}
+/* read a variant's value of simple type into out (enter + read + exit) */
+static int read_v(sd_bus_message *m, const char *sig, char type, void *out) {
+    if (sig[0] != type || sig[1]) return 0;
+    if (sd_bus_message_enter_container(m, 'v', sig) < 0) return 0;
+    char t[2] = { type, 0 };
+    sd_bus_message_read(m, t, out);
+    sd_bus_message_exit_container(m);
+    return 1;
+}
+
+/* ---------------------------------------------------------------- network (NetworkManager) */
+typedef struct { int wifi_on; char type[64]; uint32_t state; } NetP;
+static int net_prop(sd_bus_message *m, const char *k, const char *sig, void *ud) {
+    NetP *p = ud;
+    if (!strcmp(k, "WirelessEnabled")) return read_v(m, sig, 'b', &p->wifi_on);
+    if (!strcmp(k, "State")) return read_v(m, sig, 'u', &p->state);
+    if (!strcmp(k, "PrimaryConnectionType")) { const char *s = NULL; int r = read_v(m, sig, 's', &s); if (r && s) snprintf(p->type, sizeof p->type, "%s", s); return r; }
+    return 0;
+}
+static int net_reply(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e;
+    int old = net;
+    if (sd_bus_message_is_method_error(m, NULL)) net = NET_DOWN;
+    else {
+        NetP p = { 1, "", 0 };
+        each_prop(m, net_prop, &p);
+        if (p.state >= 50 && !strcmp(p.type, "802-3-ethernet")) net = NET_ETH;
+        else if (p.state >= 50) net = NET_WIFI;
+        else if (!p.wifi_on) net = NET_OFF;
+        else net = NET_DOWN;
+    }
+    if (old != (int)net) need_draw = 1;
+    return 0;
+}
+static void net_query(void) {
+    net_dirty = 0;
+    sd_bus_call_method_async(sysbus, NULL, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+        "org.freedesktop.DBus.Properties", "GetAll", net_reply, NULL, "s", "org.freedesktop.NetworkManager");
+}
+static int net_sig(sd_bus_message *m, void *ud, sd_bus_error *e) { (void)m; (void)ud; (void)e; net_dirty = 1; return 0; }
+
+/* ---------------------------------------------------------------- bluetooth (BlueZ) */
+typedef struct { int powered, any_adapter, connected; } BtP;
+static int bt_adapter_prop(sd_bus_message *m, const char *k, const char *sig, void *ud) {
+    if (!strcmp(k, "Powered")) { int v = 0; int r = read_v(m, sig, 'b', &v); if (v) ((BtP *)ud)->powered = 1; return r; }
+    return 0;
+}
+static int bt_dev_prop(sd_bus_message *m, const char *k, const char *sig, void *ud) {
+    if (!strcmp(k, "Connected")) { int v = 0; int r = read_v(m, sig, 'b', &v); if (v) ((BtP *)ud)->connected = 1; return r; }
+    return 0;
+}
+static int bt_reply(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e;
+    BtP p = { 0, 0, 0 };
+    if (!sd_bus_message_is_method_error(m, NULL) && sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") >= 0) {
+        while (sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}") > 0) {
+            const char *path; sd_bus_message_read(m, "o", &path);
+            sd_bus_message_enter_container(m, 'a', "{sa{sv}}");
+            while (sd_bus_message_enter_container(m, 'e', "sa{sv}") > 0) {
+                const char *iface; sd_bus_message_read(m, "s", &iface);
+                if (!strcmp(iface, "org.bluez.Adapter1")) { p.any_adapter = 1; each_prop(m, bt_adapter_prop, &p); }
+                else if (!strcmp(iface, "org.bluez.Device1")) each_prop(m, bt_dev_prop, &p);
+                else sd_bus_message_skip(m, "a{sv}");
+                sd_bus_message_exit_container(m);
+            }
+            sd_bus_message_exit_container(m);
+            sd_bus_message_exit_container(m);
+        }
+        sd_bus_message_exit_container(m);
+    }
+    int old = bt;
+    bt = !p.any_adapter ? BT_NONE : !p.powered ? BT_OFF : p.connected ? BT_CONN : BT_ON;
+    if (old != (int)bt) need_draw = 1;
+    return 0;
+}
+static void bt_query(void) {
+    bt_dirty = 0;
+    sd_bus_call_method_async(sysbus, NULL, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects", bt_reply, NULL, "");
+}
+static int bt_sig(sd_bus_message *m, void *ud, sd_bus_error *e) { (void)m; (void)ud; (void)e; bt_dirty = 1; return 0; }
+
+/* ---------------------------------------------------------------- volume (PipeWire via its PulseAudio side) */
+static void sink_cb(pa_context *c, const pa_sink_info *i, int eol, void *ud) {
+    (void)c; (void)ud;
+    if (eol || !i) return;
+    int v = (int)((pa_cvolume_avg(&i->volume) * 100.0) / 0x10000 + 0.5);
+    if (v != vol || i->mute != muted) { vol = v; muted = i->mute; need_draw = 1; }
+}
+static void server_cb(pa_context *c, const pa_server_info *i, void *ud) {
+    (void)ud;
+    if (!i || !i->default_sink_name) return;
+    pa_operation *o = pa_context_get_sink_info_by_name(c, i->default_sink_name, sink_cb, NULL);
+    if (o) pa_operation_unref(o);
+}
+static void sub_cb(pa_context *c, int t, uint32_t idx, void *ud) { (void)c; (void)t; (void)idx; (void)ud; pa_dirty = 1; }
+static void pa_state_cb(pa_context *c, void *ud) {
+    (void)ud;
+    int s = pa_context_get_state(c);
+    if (s == PA_READY) {
+        pa_context_set_subscribe_callback(c, sub_cb, NULL);
+        pa_operation *o = pa_context_subscribe(c, 0x0001 | 0x0080, NULL, NULL);   /* sinks + server (default sink) */
+        if (o) pa_operation_unref(o);
+        pa_dirty = 1;
+    } else if (s == PA_FAILED || s == PA_TERMINATED) {
+        pa_retry_at = now_ms() + 2000;
+    }
+}
+static void pa_connect(void) {
+    if (pctx) { pa_context_disconnect(pctx); pa_context_unref(pctx); }
+    pctx = pa_context_new(pa_mainloop_get_api(pml), "litebar");
+    pa_context_set_state_callback(pctx, pa_state_cb, NULL);
+    if (pa_context_connect(pctx, NULL, 1 | 2, NULL) < 0) pa_retry_at = now_ms() + 2000;   /* NOAUTOSPAWN | NOFAIL */
+}
+
+/* ---------------------------------------------------------------- battery + clock */
+static int read_file(const char *p, char *out, size_t n) {
+    int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t r = read(fd, out, n - 1); close(fd);
+    if (r <= 0) return 0;
+    out[r] = 0; while (r > 0 && (out[r - 1] == '\n' || out[r - 1] == ' ')) out[--r] = 0;
+    return 1;
+}
+static char bat_dir[256];
+static void bat_update(void) {
+    if (!*bat_dir) {
+        DIR *d = opendir("/sys/class/power_supply");
+        struct dirent *e;
+        while (d && (e = readdir(d))) if (!strncmp(e->d_name, "BAT", 3)) { snprintf(bat_dir, sizeof bat_dir, "/sys/class/power_supply/%s", e->d_name); break; }
+        if (d) closedir(d);
+        if (!*bat_dir) return;
+    }
+    char p[300], v[64];
+    snprintf(p, sizeof p, "%s/capacity", bat_dir);
+    int cap = read_file(p, v, sizeof v) ? atoi(v) : -1;
+    snprintf(p, sizeof p, "%s/status", bat_dir);
+    if (!read_file(p, v, sizeof v)) v[0] = 0;
+    if (cap != bat_cap || strcmp(v, bat_status)) { bat_cap = cap; snprintf(bat_status, sizeof bat_status, "%s", v); need_draw = 1; }
+}
+static void clock_update(void) {
+    time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+    char s[64]; strftime(s, sizeof s, "%a %d %b  %I:%M %p", &tm);
+    if (strcmp(s, clock_text)) { snprintf(clock_text, sizeof clock_text, "%s", s); need_draw = 1; }
+    next_clock = now_ms() + (60 - tm.tm_sec) * 1000LL + 50;
+}
+
+/* ---------------------------------------------------------------- app name (Hyprland), like bar-appname */
+static const char *pretty(const char *c) {
+    static const struct { const char *a, *b; } map[] = {
+        { "foot", "Terminal" }, { "footclient", "Terminal" }, { "kitty", "Terminal" }, { "yazi", "Files" },
+        { "macshell-settings", "Settings" }, { "helium", "Helium" }, { "net.imput.helium", "Helium" },
+        { "google-chrome", "Chrome" }, { "firefox-esr", "Firefox" }, { "org.kde.dolphin", "Dolphin" },
+        { "obsidian", "Obsidian" }, { "md.obsidian.Obsidian", "Obsidian" }, { "code", "Code" },
+        { "vesktop", "Discord" }, { "steam", "Steam" }, { "org.telegram.desktop", "Telegram" },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (!strcmp(c, map[i].a)) return map[i].b;
+    if (!strncmp(c, "libreoffice-", 12)) return "LibreOffice";
+    return c;
+}
+static void set_app(const char *cls) {
+    if (!strcmp(cls, "ds-popup") || !strcmp(cls, "file-picker")) return;
+    const char *n = pretty(cls);
+    if (strcmp(n, appname)) { snprintf(appname, sizeof appname, "%s", n); need_draw = 1; }
+}
+static int hypr_sock(const char *name) {
+    const char *rt = getenv("XDG_RUNTIME_DIR"), *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!rt || !sig) return -1;
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof a.sun_path, "%s/hypr/%s/%s", rt, sig, name);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return -1; }
+    return fd;
+}
+static void hypr_init(void) {
+    int fd = hypr_sock(".socket.sock");
+    if (fd >= 0) {
+        if (write(fd, "activewindow", 12) == 12) {
+            char buf[8192]; size_t n = 0; ssize_t r;
+            while (n < sizeof buf - 1 && (r = read(fd, buf + n, sizeof buf - 1 - n)) > 0) n += r;
+            buf[n] = 0;
+            char *c = strstr(buf, "\n\tclass: ");
+            if (c) { c += 9; char *e = strchr(c, '\n'); if (e) *e = 0; set_app(c); }
+            else set_app("");
+        }
+        close(fd);
+    }
+    hyfd = hypr_sock(".socket2.sock");
+    if (hyfd < 0) hy_retry_at = now_ms() + 1000;
+}
+static char hybuf[8192]; static size_t hylen;
+static void hypr_read(void) {
+    ssize_t r = read(hyfd, hybuf + hylen, sizeof hybuf - 1 - hylen);
+    if (r <= 0) { close(hyfd); hyfd = -1; hylen = 0; hy_retry_at = now_ms() + 1000; return; }
+    hylen += r; hybuf[hylen] = 0;
+    char *s = hybuf, *nl;
+    while ((nl = strchr(s, '\n'))) {
+        *nl = 0;
+        if (!strncmp(s, "activewindow>>", 14)) { char *c = s + 14, *comma = strchr(c, ','); if (comma) *comma = 0; set_app(c); }
+        s = nl + 1;
+    }
+    hylen = strlen(s); memmove(hybuf, s, hylen);
+    if (hylen >= sizeof hybuf - 1) hylen = 0;
+}
+
+/* ---------------------------------------------------------------- tray: items */
+static void item_free(Item *it) {
+    if (it->sig) sd_bus_slot_unref(it->sig);
+    if (it->icon) pixman_image_unref(it->icon);
+    free(it->bus); free(it->path); free(it->sender); free(it->id); free(it->menu); free(it);
+}
+typedef struct {
+    char *icon_name, *att_name, *theme_path, *title, *id, *status, *menu; int is_menu;
+    uint32_t *pix, *att_pix; int pw, ph, aw, ah;
+} ItemP;
+/* pick the pixmap closest to (and not smaller than) the bar size from a(iiay) */
+static int read_pixmaps(sd_bus_message *m, uint32_t **out, int *ow, int *oh) {
+    if (sd_bus_message_enter_container(m, 'v', "a(iiay)") < 0) return 0;
+    sd_bus_message_enter_container(m, 'a', "(iiay)");
+    while (sd_bus_message_enter_container(m, 'r', "iiay") > 0) {
+        int32_t w, h; const void *d; size_t n;
+        sd_bus_message_read(m, "ii", &w, &h);
+        sd_bus_message_read_array(m, 'y', &d, &n);
+        sd_bus_message_exit_container(m);
+        if (w <= 0 || h <= 0 || n < (size_t)w * h * 4) continue;
+        int better = !*out || (*ow < TRAY_ICON ? w > *ow : (w >= TRAY_ICON && w < *ow));
+        if (!better) continue;
+        free(*out); *out = malloc((size_t)w * h * 4); *ow = w; *oh = h;
+        const uint8_t *b = d;
+        for (int i = 0; i < w * h; i++) (*out)[i] = (uint32_t)b[4*i] << 24 | b[4*i+1] << 16 | b[4*i+2] << 8 | b[4*i+3];
+    }
+    sd_bus_message_exit_container(m);
+    sd_bus_message_exit_container(m);
+    return 1;
+}
+static int item_prop(sd_bus_message *m, const char *k, const char *sig, void *ud) {
+    ItemP *p = ud; const char *s = NULL; int r;
+#define STR(name, field) if (!strcmp(k, name)) { r = read_v(m, sig, sig[0] == 'o' ? 'o' : 's', &s); if (r && s) { free(p->field); p->field = strdup(s); } return r; }
+    STR("IconName", icon_name) STR("AttentionIconName", att_name) STR("IconThemePath", theme_path)
+    STR("Title", title) STR("Id", id) STR("Status", status) STR("Menu", menu)
+#undef STR
+    if (!strcmp(k, "ItemIsMenu")) return read_v(m, sig, 'b', &p->is_menu);
+    if (!strcmp(k, "IconPixmap") && !strcmp(sig, "a(iiay)")) return read_pixmaps(m, &p->pix, &p->pw, &p->ph);
+    if (!strcmp(k, "AttentionIconPixmap") && !strcmp(sig, "a(iiay)")) return read_pixmaps(m, &p->att_pix, &p->aw, &p->ah);
+    return 0;
+}
+static int item_reply(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)e;
+    Item *it = ud;
+    int alive = 0;
+    for (int i = 0; i < nitems; i++) if (items[i] == it) alive = 1;
+    if (!alive || sd_bus_message_is_method_error(m, NULL)) return 0;
+    ItemP p; memset(&p, 0, sizeof p);
+    each_prop(m, item_prop, &p);
+    it->passive = p.status && !strcmp(p.status, "Passive");
+    it->attention = p.status && !strcmp(p.status, "NeedsAttention");
+    it->item_is_menu = p.is_menu;
+    free(it->menu); it->menu = p.menu && strcmp(p.menu, "/") ? strdup(p.menu) : NULL;
+    free(it->id); it->id = xstrdup(p.title && *p.title ? p.title : p.id);
+    pixman_image_t *icon = NULL; char path[1024];
+    const char *name = it->attention && p.att_name && *p.att_name ? p.att_name : p.icon_name;
+    if (it->attention && p.att_pix) { premul(p.att_pix, (size_t)p.aw * p.ah); icon = scale_icon(p.att_pix, p.aw, p.ah); }
+    if (!icon && name && *name && find_icon(name, p.theme_path, path, sizeof path)) icon = load_png(path);
+    if (!icon && p.pix) { premul(p.pix, (size_t)p.pw * p.ph); icon = scale_icon(p.pix, p.pw, p.ph); }
+    if (it->icon) pixman_image_unref(it->icon);
+    it->icon = icon;
+    const char *l = it->id && *it->id ? it->id : "?"; const char *q = l; utf8_next(&q);
+    snprintf(it->letter, sizeof it->letter, "%.*s", (int)(q - l), l);
+    if (it->letter[0] >= 'a' && it->letter[0] <= 'z') it->letter[0] -= 32;
+    free(p.icon_name); free(p.att_name); free(p.theme_path); free(p.title); free(p.id); free(p.status); free(p.menu);
+    free(p.pix); free(p.att_pix);
+    need_draw = 1;
+    return 0;
+}
+static void item_query(Item *it) {
+    sd_bus_call_method_async(userbus, NULL, it->bus, it->path, "org.freedesktop.DBus.Properties", "GetAll",
+        item_reply, it, "s", "org.kde.StatusNotifierItem");
+}
+static int item_sig(sd_bus_message *m, void *ud, sd_bus_error *e) { (void)m; (void)e; item_query(ud); return 0; }
+
+static void watcher_emit(const char *signal, const char *arg) {
+    if (arg) sd_bus_emit_signal(userbus, "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", signal, "s", arg);
+    else sd_bus_emit_signal(userbus, "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", signal, "");
+}
+static void item_remove(int i) {
+    char full[1024]; snprintf(full, sizeof full, "%s%s", items[i]->bus, items[i]->path);
+    item_free(items[i]);
+    memmove(items + i, items + i + 1, (nitems - i - 1) * sizeof *items); nitems--;
+    watcher_emit("StatusNotifierItemUnregistered", full);
+    need_draw = 1;
+}
+static int m_reg_item(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e;
+    const char *svc; if (sd_bus_message_read(m, "s", &svc) < 0) return -EINVAL;
+    const char *sender = sd_bus_message_get_sender(m);
+    const char *bus = svc[0] == '/' ? sender : svc, *path = svc[0] == '/' ? svc : "/StatusNotifierItem";
+    for (int i = 0; i < nitems; i++) if (!strcmp(items[i]->bus, bus) && !strcmp(items[i]->path, path)) return sd_bus_reply_method_return(m, "");
+    if (nitems < 32) {
+        Item *it = calloc(1, sizeof *it);
+        it->bus = strdup(bus); it->path = strdup(path); it->sender = xstrdup(sender); it->id = strdup("");
+        strcpy(it->letter, "?");
+        it->passive = 1;   /* hidden until its properties arrive */
+        items[nitems++] = it;
+        sd_bus_match_signal(userbus, &it->sig, bus, path, "org.kde.StatusNotifierItem", NULL, item_sig, it);
+        item_query(it);
+        char full[1024]; snprintf(full, sizeof full, "%s%s", bus, path);
+        watcher_emit("StatusNotifierItemRegistered", full);
+    }
+    return sd_bus_reply_method_return(m, "");
+}
+static int m_reg_host(sd_bus_message *m, void *ud, sd_bus_error *e) { (void)ud; (void)e; return sd_bus_reply_method_return(m, ""); }
+static int p_items(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *r, void *ud, sd_bus_error *e) {
+    (void)b; (void)path; (void)iface; (void)prop; (void)ud; (void)e;
+    sd_bus_message_open_container(r, 'a', "s");
+    for (int i = 0; i < nitems; i++) { char full[1024]; snprintf(full, sizeof full, "%s%s", items[i]->bus, items[i]->path); sd_bus_message_append(r, "s", full); }
+    return sd_bus_message_close_container(r);
+}
+static int p_true(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *r, void *ud, sd_bus_error *e) {
+    (void)b; (void)path; (void)iface; (void)prop; (void)ud; (void)e; return sd_bus_message_append(r, "b", 1);
+}
+static int p_ver(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *r, void *ud, sd_bus_error *e) {
+    (void)b; (void)path; (void)iface; (void)prop; (void)ud; (void)e; return sd_bus_message_append(r, "i", 0);
+}
+static const sd_bus_vtable watcher_vt[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("RegisterStatusNotifierItem", "s", "", m_reg_item, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("RegisterStatusNotifierHost", "s", "", m_reg_host, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_PROPERTY("RegisteredStatusNotifierItems", "as", p_items, 0, 0),
+    SD_BUS_PROPERTY("IsStatusNotifierHostRegistered", "b", p_true, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("ProtocolVersion", "i", p_ver, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_SIGNAL("StatusNotifierItemRegistered", "s", 0),
+    SD_BUS_SIGNAL("StatusNotifierItemUnregistered", "s", 0),
+    SD_BUS_SIGNAL("StatusNotifierHostRegistered", "", 0),
+    SD_BUS_VTABLE_END
+};
+static int name_owner_changed(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e;
+    const char *name, *old, *new_;
+    if (sd_bus_message_read(m, "sss", &name, &old, &new_) < 0 || *new_) return 0;
+    for (int i = nitems - 1; i >= 0; i--)
+        if (!strcmp(items[i]->bus, name) || !strcmp(items[i]->sender, name)) item_remove(i);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- tray: clicks and menus */
+static char *clean_label(const char *s) {   /* drop _ mnemonics ("__" = "_"), "|" would split menu-tui's shortcut */
+    char *o = malloc(strlen(s) * 1 + 1), *d = o;
+    for (; *s; s++) {
+        if (*s == '_') { if (s[1] == '_') { *d++ = '_'; s++; } continue; }
+        *d++ = *s == '|' ? '/' : *s;
+    }
+    *d = 0; return o;
+}
+static void ments_clear(void) { for (int i = 0; i < nments; i++) free(ments[i].label); nments = 0; }
+static void ments_add(const char *label, int id) {
+    if (nments >= 62) return;
+    if (!label) { if (!nments || !ments[nments - 1].label) return; }   /* no leading/double separators */
+    ments[nments].label = label ? strdup(label) : NULL; ments[nments].id = id; nments++;
+}
+typedef struct { char *label; int visible, enabled, sep, toggle, checked, submenu; } MProps;
+static int menu_prop(sd_bus_message *m, const char *k, const char *sig, void *ud) {
+    MProps *p = ud; const char *s = NULL; int v, r;
+    if (!strcmp(k, "label")) { r = read_v(m, sig, 's', &s); if (r && s) { free(p->label); p->label = clean_label(s); } return r; }
+    if (!strcmp(k, "type")) { r = read_v(m, sig, 's', &s); if (r && s) p->sep = !strcmp(s, "separator"); return r; }
+    if (!strcmp(k, "visible")) return read_v(m, sig, 'b', &p->visible);
+    if (!strcmp(k, "enabled")) return read_v(m, sig, 'b', &p->enabled);
+    if (!strcmp(k, "toggle-type")) { r = read_v(m, sig, 's', &s); if (r && s) p->toggle = *s != 0; return r; }
+    if (!strcmp(k, "toggle-state")) { v = 0; r = read_v(m, sig, 'i', &v); if (r) p->checked = v == 1; return r; }
+    if (!strcmp(k, "children-display")) { r = read_v(m, sig, 's', &s); if (r && s) p->submenu = !strcmp(s, "submenu"); return r; }
+    return 0;
+}
+/* one layout node: (ia{sv}av); children are variants holding the same struct */
+static void menu_node(sd_bus_message *m, const char *prefix, int depth) {
+    int32_t id; sd_bus_message_read(m, "i", &id);
+    MProps p = { NULL, 1, 1, 0, 0, 0, 0 };
+    each_prop(m, menu_prop, &p);
+    char label[512] = "";
+    if (depth > 0 && p.visible) {
+        if (p.sep) ments_add(NULL, 0);
+        else {
+            snprintf(label, sizeof label, "%s%s%s", prefix, p.toggle && p.checked ? "✓ " : "", p.label ? p.label : "");
+            if (!p.submenu) ments_add(label, p.enabled ? id : -1);
+        }
+    }
+    sd_bus_message_enter_container(m, 'a', "v");
+    char sub[512];
+    snprintf(sub, sizeof sub, "%s", depth > 0 && p.label ? p.label : "");
+    if (*sub) strncat(sub, " › ", sizeof sub - strlen(sub) - 1);
+    while (sd_bus_message_enter_container(m, 'v', "(ia{sv}av)") > 0) {
+        sd_bus_message_enter_container(m, 'r', "ia{sv}av");
+        if (p.visible && depth < 3) menu_node(m, depth > 0 ? sub : prefix, depth + 1);
+        else sd_bus_message_skip(m, "ia{sv}av");
+        sd_bus_message_exit_container(m);
+        sd_bus_message_exit_container(m);
+    }
+    sd_bus_message_exit_container(m);
+    free(p.label);
+}
+static void menu_show(const char *popup_name) {
+    while (nments && !ments[nments - 1].label) { nments--; }
+    if (!nments || menu_fd >= 0) return;
+    int w = 22;
+    for (int i = 0; i < nments; i++) if (ments[i].label) {
+        int n = 0; const char *s = ments[i].label; while (*s) { utf8_next(&s); n++; }
+        if (n + 6 > w) w = n + 6;
+    }
+    char size[32]; snprintf(size, sizeof size, "%dx%d", w, nments + 2);
+    int fds[2]; if (pipe2(fds, O_CLOEXEC) < 0) return;
+    pid_t p = fork();
+    if (p == 0) {
+        child_reset();
+        dup2(fds[1], 1);
+        int dn = open("/dev/null", O_RDWR); dup2(dn, 0); dup2(dn, 2);
+        const char *argv[80]; int a = 0;
+        argv[a++] = "sh"; argv[a++] = "-c";
+        argv[a++] = "n=$1 s=$2; shift 2; o=$(mktemp \"${XDG_RUNTIME_DIR:-/tmp}/litebar-menu.XXXXXX\") || exit 1; "
+                    "POPUP_NAME=$n dsh popup \"$s\" menu-tui \"$o\" \"$@\"; cat \"$o\"; rm -f \"$o\"";
+        argv[a++] = "litebar-menu"; argv[a++] = popup_name; argv[a++] = size;
+        for (int i = 0; i < nments; i++) argv[a++] = ments[i].label ? ments[i].label : "-";
+        argv[a] = NULL;
+        execv("/bin/sh", (char **)argv); _exit(127);
+    }
+    close(fds[1]);
+    if (p < 0) { close(fds[0]); return; }
+    menu_fd = fds[0]; menu_pid = p; menu_len = 0;
+}
+static int layout_reply(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)e;
+    char *name = ud;
+    ments_clear();
+    if (!sd_bus_message_is_method_error(m, NULL)) {
+        uint32_t rev; sd_bus_message_read(m, "u", &rev);
+        if (sd_bus_message_enter_container(m, 'r', "ia{sv}av") > 0) { menu_node(m, "", 0); sd_bus_message_exit_container(m); }
+    }
+    menu_show(name);
+    free(name);
+    return 0;
+}
+static void tray_menu(Item *it, int idx) {
+    if (!it->menu) return;
+    free(menu_bus); free(menu_path); menu_bus = strdup(it->bus); menu_path = strdup(it->menu);
+    sd_bus_call_method_async(userbus, NULL, it->bus, it->menu, "com.canonical.dbusmenu", "AboutToShow", NULL, NULL, "i", 0);
+    char *name; if (asprintf(&name, "menu-tray-%d", idx) < 0) return;
+    sd_bus_call_method_async(userbus, NULL, it->bus, it->menu, "com.canonical.dbusmenu", "GetLayout",
+        layout_reply, name, "iias", 0, -1, 0);
+}
+static void menu_done(void) {
+    close(menu_fd); menu_fd = -1;
+    waitpid(menu_pid, NULL, 0);
+    menu_out[menu_len] = 0;
+    char *nl = strchr(menu_out, '\n'); if (nl) *nl = 0;
+    if (!*menu_out || !menu_bus) return;
+    for (int i = 0; i < nments; i++) if (ments[i].label && !strcmp(ments[i].label, menu_out)) {
+        if (ments[i].id >= 0)
+            sd_bus_call_method_async(userbus, NULL, menu_bus, menu_path, "com.canonical.dbusmenu", "Event", NULL, NULL,
+                "isvu", ments[i].id, "clicked", "i", 0, (uint32_t)time(NULL));
+        break;
+    }
+}
+typedef struct { Item *it; int idx; } Act;
+static int activate_reply(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)e;
+    Act *a = ud;
+    int alive = 0;
+    for (int i = 0; i < nitems; i++) if (items[i] == a->it) alive = 1;
+    if (alive && sd_bus_message_is_method_error(m, NULL)) tray_menu(a->it, a->idx);   /* no Activate: show the menu */
+    free(a);
+    return 0;
+}
+static void tray_click(int idx, uint32_t button) {
+    if (idx < 0 || idx >= nitems) return;
+    Item *it = items[idx];
+    if (button == 0x111 /* BTN_RIGHT */ || (button == 0x110 && it->item_is_menu)) { tray_menu(it, idx); return; }
+    if (button == 0x110) {
+        Act *a = malloc(sizeof *a); a->it = it; a->idx = idx;
+        sd_bus_call_method_async(userbus, NULL, it->bus, it->path, "org.kde.StatusNotifierItem", "Activate",
+            activate_reply, a, "ii", ptr_x, BAR_H);
+    } else if (button == 0x112) {
+        sd_bus_call_method_async(userbus, NULL, it->bus, it->path, "org.kde.StatusNotifierItem", "SecondaryActivate",
+            NULL, NULL, "ii", ptr_x, BAR_H);
+    }
+}
+
+/* ---------------------------------------------------------------- clicks */
+static void click(uint32_t button) {
+    int L = button == 0x110, R = button == 0x111;
+    for (int i = 0; i < nareas; i++) {
+        Area *a = &areas[i];
+        if (ptr_x < a->x0 || ptr_x >= a->x1) continue;
+        switch (a->kind) {
+        case A_LOGO:   if (L) spawn("ds prefs"); else if (R) spawn("ds power"); break;
+        case A_APP:    if (L) spawn("ds appmenu app"); break;
+        case A_FILE:   if (L) spawn("ds appmenu file"); break;
+        case A_EDIT:   if (L) spawn("ds appmenu edit"); break;
+        case A_VIEW:   if (L) spawn("ds appmenu view"); break;
+        case A_WINDOW: if (L) spawn("ds appmenu window"); break;
+        case A_HELP:   if (L) spawn("ds appmenu help"); break;
+        case A_NET:    if (L) spawn("ds wifi"); else if (R) spawn("toggle-wifi"); break;
+        case A_BT:     if (L) spawn("ds bluetooth"); break;
+        case A_VOL:    if (L) spawn("ds sound"); else if (R) spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"); break;
+        case A_BAT:    if (L) spawn("ds power-mode"); break;
+        case A_CLOCK:  if (L) spawn("ds calendar"); break;
+        case A_TRAY:   tray_click(a->idx, button); break;
+        }
+        return;
+    }
+}
+static void scroll(int dir) {
+    for (int i = 0; i < nareas; i++)
+        if (areas[i].kind == A_VOL && ptr_x >= areas[i].x0 && ptr_x < areas[i].x1)
+            spawn(dir < 0 ? "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+" : "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+}
+static void update_hover(void) {
+    int h = -1;
+    if (ptr_in) for (int i = 0; i < nareas; i++)
+        if (hoverable(areas[i].kind) && ptr_x >= areas[i].x0 && ptr_x < areas[i].x1) h = i;
+    if (h != hover) { hover = h; need_draw = 1; }
+}
+
+/* ---------------------------------------------------------------- wayland */
+static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)s; (void)y;
+    ptr_in = 1; ptr_x = wl_fixed_to_int(x);
+    if (cshape) wp_cursor_shape_device_v1_set_shape(cshape, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    update_hover();
+}
+static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+    (void)d; (void)p; (void)serial; (void)s; ptr_in = 0; update_hover();
+}
+static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)t; (void)y; ptr_x = wl_fixed_to_int(x); update_hover();
+}
+static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
+    (void)d; (void)p; (void)serial; (void)t;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) click(button);
+}
+static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+    (void)d; (void)p; (void)t;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    scroll_acc += wl_fixed_to_double(v);
+    while (scroll_acc <= -10) { scroll(-1); scroll_acc += 10; }
+    while (scroll_acc >= 10) { scroll(1); scroll_acc -= 10; }
+}
+static void p_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void p_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void p_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; scroll_acc = 0; }
+static void p_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
+static const struct wl_pointer_listener ptr_lis = { p_enter, p_leave, p_motion, p_button, p_axis, p_frame, p_axis_source, p_axis_stop, p_axis_discrete, NULL, NULL };
+
+static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
+    (void)d;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) {
+        ptr = wl_seat_get_pointer(s);
+        wl_pointer_add_listener(ptr, &ptr_lis, NULL);
+        if (cshape_mgr) cshape = wp_cursor_shape_manager_v1_get_pointer(cshape_mgr, ptr);
+    }
+}
+static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
+static const struct wl_seat_listener seat_lis = { seat_caps, seat_name };
+
+static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+    (void)d;
+    if (!strcmp(iface, wl_compositor_interface.name)) comp = wl_registry_bind(r, name, &wl_compositor_interface, 4);
+    else if (!strcmp(iface, wl_shm_interface.name)) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+    else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) lshell = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
+    else if (!strcmp(iface, wl_seat_interface.name) && !seat) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 7 ? ver : 7); wl_seat_add_listener(seat, &seat_lis, NULL); }
+    else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name)) cshape_mgr = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
+}
+static void reg_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
+static const struct wl_registry_listener reg_lis = { reg_global, reg_remove };
+
+static void surf_destroy(void);
+static void ls_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+    (void)d; (void)h;
+    zwlr_layer_surface_v1_ack_configure(l, serial);
+    bar_w = w; configured = 1; need_draw = 1;
+}
+static int surf_closed;
+static void ls_closed(void *d, struct zwlr_layer_surface_v1 *l) { (void)d; (void)l; surf_closed = 1; }
+static const struct zwlr_layer_surface_v1_listener ls_lis = { ls_configure, ls_closed };
+
+static void surf_create(void) {
+    surf = wl_compositor_create_surface(comp);
+    lsurf = zwlr_layer_shell_v1_get_layer_surface(lshell, surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "waybar");
+    zwlr_layer_surface_v1_add_listener(lsurf, &ls_lis, NULL);
+    zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_size(lsurf, 0, BAR_H);
+    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, BAR_H);
+    wl_surface_commit(surf);
+    configured = 0;
+}
+static void surf_destroy(void) {
+    if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
+    if (surf) wl_surface_destroy(surf);
+    lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1;
+}
+
+/* ---------------------------------------------------------------- main loop (libpulse's loop, our poll) */
+static void bus_process(sd_bus *b) { if (b) while (sd_bus_process(b, NULL) > 0) ; }
+static int bus_timeout_ms(sd_bus *b) {
+    uint64_t t; if (!b || sd_bus_get_timeout(b, &t) < 0 || t == UINT64_MAX) return -1;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+    return t <= now ? 0 : (int)((t - now + 999) / 1000);
+}
+static int min_to(int a, int b) { return a < 0 ? b : b < 0 ? a : a < b ? a : b; }
+
+static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *ud) {
+    (void)ud;
+    struct pollfd f[nfds + 8];
+    memcpy(f, ufds, nfds * sizeof *f);
+    int n = nfds, iw, ihy = -1, isig, imenu = -1;
+    while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+    wl_display_flush(dpy);
+    iw = n; f[n++] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 };
+    if (sysbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(sysbus), sd_bus_get_events(sysbus), 0 }; }
+    if (userbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(userbus), sd_bus_get_events(userbus), 0 }; }
+    if (hyfd >= 0) { ihy = n; f[n++] = (struct pollfd){ hyfd, POLLIN, 0 }; }
+    isig = n; f[n++] = (struct pollfd){ sigfd, POLLIN, 0 };
+    if (menu_fd >= 0) { imenu = n; f[n++] = (struct pollfd){ menu_fd, POLLIN, 0 }; }
+
+    long long now = now_ms();
+    int to = timeout;
+    to = min_to(to, bus_timeout_ms(sysbus));
+    to = min_to(to, bus_timeout_ms(userbus));
+    to = min_to(to, next_clock > now ? (int)(next_clock - now) : 0);
+    to = min_to(to, next_bat > now ? (int)(next_bat - now) : 0);
+    if (hy_retry_at) to = min_to(to, hy_retry_at > now ? (int)(hy_retry_at - now) : 0);
+    if (pa_retry_at) to = min_to(to, pa_retry_at > now ? (int)(pa_retry_at - now) : 0);
+    if (need_draw && configured) to = min_to(to, 0);
+
+    int r = poll(f, n, to);
+    if (r < 0) { wl_display_cancel_read(dpy); return errno == EINTR ? 0 : -1; }
+
+    if (f[iw].revents & POLLIN) { if (wl_display_read_events(dpy) < 0) { fprintf(stderr, "litebar: wayland connection lost\n"); exit(1); } }
+    else wl_display_cancel_read(dpy);
+    if (f[iw].revents & (POLLERR | POLLHUP)) exit(1);
+    if (wl_display_dispatch_pending(dpy) < 0) exit(1);
+
+    bus_process(sysbus); bus_process(userbus);
+    if (ihy >= 0 && f[ihy].revents) hypr_read();
+    if (f[isig].revents & POLLIN) {
+        struct signalfd_siginfo si;
+        while (read(sigfd, &si, sizeof si) == sizeof si) {
+            if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
+            else exit(0);
+        }
+    }
+    if (imenu >= 0 && f[imenu].revents) {
+        ssize_t k = read(menu_fd, menu_out + menu_len, sizeof menu_out - 1 - menu_len);
+        if (k > 0) menu_len += k; else menu_done();
+    }
+    now = now_ms();
+    if (now >= next_clock) clock_update();
+    if (now >= next_bat) { bat_update(); next_bat = now + 5000; }
+    if (hy_retry_at && now >= hy_retry_at) { hy_retry_at = 0; hypr_init(); }
+
+    int pr = 0;
+    for (unsigned long i = 0; i < nfds; i++) { ufds[i].revents = f[i].revents; if (f[i].revents) pr++; }
+    return pr;
+}
+
+int main(void) {
+    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGUSR1); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+    sigprocmask(SIG_BLOCK, &ss, NULL);
+    sigfd = signalfd(-1, &ss, SFD_CLOEXEC | SFD_NONBLOCK);
+    signal(SIGPIPE, SIG_IGN);
+
+    fcft_init(FCFT_LOG_COLORIZE_NEVER, false, FCFT_LOG_CLASS_ERROR);
+    const char *names[] = { FONT };
+    font = fcft_from_name(1, names, NULL);
+    if (!font) { fprintf(stderr, "litebar: font not found\n"); return 1; }
+
+    dpy = wl_display_connect(NULL);
+    if (!dpy) { fprintf(stderr, "litebar: no wayland display\n"); return 1; }
+    struct wl_registry *reg = wl_display_get_registry(dpy);
+    wl_registry_add_listener(reg, &reg_lis, NULL);
+    wl_display_roundtrip(dpy);
+    if (!comp || !shm || !lshell) { fprintf(stderr, "litebar: compositor lacks layer-shell\n"); return 1; }
+    if (cshape_mgr && ptr && !cshape) cshape = wp_cursor_shape_manager_v1_get_pointer(cshape_mgr, ptr);
+    surf_create();
+
+    if (sd_bus_open_system(&sysbus) >= 0) {
+        sd_bus_match_signal(sysbus, NULL, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+            "org.freedesktop.DBus.Properties", "PropertiesChanged", net_sig, NULL);
+        sd_bus_match_signal(sysbus, NULL, "org.freedesktop.NetworkManager", NULL, "org.freedesktop.NetworkManager", "StateChanged", net_sig, NULL);
+        sd_bus_add_match(sysbus, NULL, "type='signal',sender='org.bluez'", bt_sig, NULL);
+        sd_bus_match_signal(sysbus, NULL, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", bt_sig, NULL);
+    } else sysbus = NULL;
+    if (sd_bus_open_user(&userbus) >= 0) {
+        sd_bus_add_object_vtable(userbus, NULL, "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", watcher_vt, NULL);
+        sd_bus_match_signal(userbus, NULL, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", name_owner_changed, NULL);
+        int r = sd_bus_request_name(userbus, "org.kde.StatusNotifierWatcher", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_QUEUE);
+        if (r < 0) fprintf(stderr, "litebar: tray watcher name: %s\n", strerror(-r));
+        char host[64]; snprintf(host, sizeof host, "org.kde.StatusNotifierHost-%d", getpid());
+        sd_bus_request_name(userbus, host, 0);
+        watcher_emit("StatusNotifierHostRegistered", NULL);
+    } else userbus = NULL;
+
+    pml = pa_mainloop_new();
+    pa_mainloop_set_poll_func(pml, poll_cb, NULL);
+    pa_connect();
+
+    clock_update(); bat_update(); next_bat = now_ms() + 5000;
+    hypr_init();
+
+    for (;;) {
+        if (pa_retry_at && now_ms() >= pa_retry_at) { pa_retry_at = 0; pa_connect(); }
+        if (pa_dirty && pctx && pa_context_get_state(pctx) == PA_READY) {
+            pa_dirty = 0;
+            pa_operation *o = pa_context_get_server_info(pctx, server_cb, NULL);
+            if (o) pa_operation_unref(o);
+        }
+        if (net_dirty && sysbus) net_query();
+        if (bt_dirty && sysbus) bt_query();
+        if (surf_closed) { surf_closed = 0; surf_destroy(); if (visible) surf_create(); }
+        if (need_draw) { update_hover(); draw(); }
+        if (pa_mainloop_iterate(pml, 1, NULL) < 0) { fprintf(stderr, "litebar: main loop failed\n"); return 1; }
+    }
+}

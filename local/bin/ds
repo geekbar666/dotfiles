@@ -34,9 +34,12 @@ wob_send() {   # $1 = 0..100 (values over 100 are clamped by wob's max)
 }
 vol_pct() { wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{ if ($3 == "[MUTED]") print 0; else printf "%d\n", $2 * 100 }'; }
 
+# top bar: litebar (C, ~/.local/src/lite-tools, 2026-11-30). Set BAR=waybar to go back to waybar.
+BAR=${BAR:-litebar}
+
 start_lite() {
-    pkill -x waybar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob
-    setsid waybar >/dev/null 2>&1 &
+    pkill -x waybar; pkill -x litebar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob
+    setsid "$BAR" >/dev/null 2>&1 &
     setsid mako >/dev/null 2>&1 &
     rm -f "$WOB"; mkfifo "$WOB"
     setsid sh -c "tail -f '$WOB' | wob" >/dev/null 2>&1 &
@@ -51,7 +54,7 @@ start_lite() {
       awww restore >/dev/null 2>&1 ) &
 }
 stop_lite() {
-    pkill -x waybar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob; pkill -x hypridle
+    pkill -x waybar; pkill -x litebar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob; pkill -x hypridle
 }
 
 case "$1" in
@@ -70,7 +73,7 @@ clipboard)
 emoji)
     notify-send "Emoji" "No emoji picker (use the keyboard's emoji input or copy from the web)." ;;
 bar-toggle)
-    pkill -USR1 -x waybar ;;
+    pkill -USR1 -x litebar; pkill -USR1 -x waybar ;;
 switcher)
     hyprctl dispatch 'hl.dsp.window.cycle_next()' >/dev/null && hyprctl dispatch 'hl.dsp.window.bring_to_top()' >/dev/null ;;
 wallpapers)
