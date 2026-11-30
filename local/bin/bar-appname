@@ -1,52 +1,44 @@
-#!/usr/bin/env python3
+#!/bin/dash
 # App name for the waybar (custom/appname). Like hyprland/window, but popups and pickers (ds-popup,
 # file-picker) don't count, so the name stays put while a bar menu is open (no flicker). Part of `ds`.
-import json, os, re, socket, subprocess, sys, time
+# Shell rewrite of the old Python version (2026-11-29, ~12 MB -> ~2 MB). Undo: restore bar-appname.bak-python.
 
-SKIP = {"ds-popup", "file-picker"}
-NAMES = [("foot", "Terminal"), ("footclient", "Terminal"), ("kitty", "Terminal"), ("yazi", "Files"),
-         ("macshell-settings", "Settings"), ("helium", "Helium"), ("net.imput.helium", "Helium"),
-         ("google-chrome", "Chrome"), ("firefox-esr", "Firefox"), ("org.kde.dolphin", "Dolphin"),
-         ("obsidian", "Obsidian"), ("md.obsidian.Obsidian", "Obsidian"), ("code", "Code"),
-         ("vesktop", "Discord"), ("steam", "Steam"), ("org.telegram.desktop", "Telegram"),
-         ("libreoffice-.*", "LibreOffice")]
+pretty() {
+    case "$1" in
+        foot|footclient|kitty) echo Terminal ;;
+        yazi) echo Files ;;
+        macshell-settings) echo Settings ;;
+        helium|net.imput.helium) echo Helium ;;
+        google-chrome) echo Chrome ;;
+        firefox-esr) echo Firefox ;;
+        org.kde.dolphin) echo Dolphin ;;
+        obsidian|md.obsidian.Obsidian) echo Obsidian ;;
+        code) echo Code ;;
+        vesktop) echo Discord ;;
+        steam) echo Steam ;;
+        org.telegram.desktop) echo Telegram ;;
+        libreoffice-*) echo LibreOffice ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
 
-def pretty(cls):
-    for pat, name in NAMES:
-        if re.fullmatch(pat, cls):
-            return name
-    return cls
+last="-"
+show() {
+    case "$1" in ds-popup|file-picker) return ;; esac
+    [ "$1" = "$last" ] && return
+    last=$1
+    name=$(pretty "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    if [ -z "$1" ]; then cls=empty; else cls=app; fi
+    printf '{"text": "%s", "class": "%s"}\n' "$name" "$cls"
+}
 
-last = None
-def show(cls):
-    global last
-    if cls in SKIP or cls == last:
-        return
-    last = cls
-    print(json.dumps({"text": pretty(cls), "class": "empty" if not cls else "app"}), flush=True)
-
-def current():
-    try:
-        return json.loads(subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True).stdout or "{}").get("class") or ""
-    except Exception:
-        return ""
-
-path = f"{os.environ['XDG_RUNTIME_DIR']}/hypr/{os.environ['HYPRLAND_INSTANCE_SIGNATURE']}/.socket2.sock"
-while True:
-    try:
-        s = socket.socket(socket.AF_UNIX); s.connect(path)
-        show(current())
-        buf = b""
-        while True:
-            data = s.recv(4096)
-            if not data:
-                break
-            buf += data
-            *lines, buf = buf.split(b"\n")
-            for line in lines:
-                ev, _, arg = line.decode(errors="replace").partition(">>")
-                if ev == "activewindow":
-                    show(arg.split(",", 1)[0])
-    except Exception:
-        pass
-    time.sleep(1)
+sock="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+while :; do
+    show "$(hyprctl activewindow | sed -n 's/^[[:space:]]*class: //p' | head -n1)"
+    socat -u "UNIX-CONNECT:$sock" - 2>/dev/null | while IFS= read -r line; do
+        case "$line" in
+            "activewindow>>"*) c=${line#activewindow>>}; show "${c%%,*}" ;;
+        esac
+    done
+    sleep 1
+done

@@ -11,3 +11,4 @@ fonts-jetbrains-mono fonts-font-awesome
 # a Nerd Font (JetBrainsMono Nerd Font) for the bar icons,
 # xdg-desktop-portal-termfilechooser (build from github.com/hunkyburrito/xdg-desktop-portal-termfilechooser with
 #   meson setup build --prefix=$HOME/.local; needs meson ninja-build scdoc libinih-dev libsystemd-dev pkg-config)
+socat
