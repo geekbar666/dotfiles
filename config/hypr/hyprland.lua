@@ -44,9 +44,9 @@ hl.config({
             render_power = 3,
             color        = "rgba(00000088)",
         },
-        -- blur behind the bar, notifications and launcher (layer rules at the end)
+        -- blur off 2026-11-29 (saves memory; bar/popups are solid black). Undo: hyprland.lua.bak-blur
         blur = {
-            enabled  = true,
+            enabled  = false,
             size     = 8,
             passes   = 2,
             vibrancy = 0,
@@ -134,10 +134,10 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("ds start")
 end)
 
--- Desktop: blur behind the bar, notifications, launcher and volume bar
-hl.layer_rule({ name = "lite-waybar", match = { namespace = "waybar" },        blur = true, ignore_alpha = 0.1 })
-hl.layer_rule({ name = "lite-mako",   match = { namespace = "notifications" }, blur = true, ignore_alpha = 0.1 })
-hl.layer_rule({ name = "lite-fuzzel", match = { namespace = "launcher" },      blur = true, ignore_alpha = 0.1 })
-hl.layer_rule({ name = "lite-wob",    match = { namespace = "wob" },           blur = true, ignore_alpha = 0.1 })
+-- Desktop blur rules disabled 2026-11-29 (blur is off, surfaces are solid black)
+-- hl.layer_rule({ name = "lite-waybar", match = { namespace = "waybar" },        blur = true, ignore_alpha = 0.1 })
+-- hl.layer_rule({ name = "lite-mako",   match = { namespace = "notifications" }, blur = true, ignore_alpha = 0.1 })
+-- hl.layer_rule({ name = "lite-fuzzel", match = { namespace = "launcher" },      blur = true, ignore_alpha = 0.1 })
+-- hl.layer_rule({ name = "lite-wob",    match = { namespace = "wob" },           blur = true, ignore_alpha = 0.1 })
 hl.window_rule({ name = "lite-popup", match = { class = "^ds-popup$" }, float = true, animation = "slide top" })   -- size from foot -W; position set per click by `ds` (rule "ds-popup-pos")
 hl.window_rule({ name = "file-picker", match = { class = "^file-picker$" }, float = true })   -- yazi as a file picker (telegram-tui's + button); size from foot -W
