@@ -3,6 +3,12 @@
 # load /etc/profile + ~/.profile (adds ~/.local/bin to PATH), then a fish login shell runs start-hyprland.
 # NO_AT_BRIDGE / GTK_A11Y: apps skip the accessibility bus (at-spi), 2026-11-29. Undo: remove both + systemctl --user unmask at-spi-dbus-bus.service
 export NO_AT_BRIDGE=1 GTK_A11Y=none
+# Everything native Wayland (Xwayland is off), 2026-11-29. Undo: delete these lines (backup hyprland-session.bak-wayland)
+export ELECTRON_OZONE_PLATFORM_HINT=wayland QT_QPA_PLATFORM=wayland GDK_BACKEND=wayland SDL_VIDEODRIVER=wayland \
+       MOZ_ENABLE_WAYLAND=1 CLUTTER_BACKEND=wayland SAL_USE_VCLPLUGIN=gtk3 _JAVA_AWT_WM_NONREPARENTING=1
+# hand the same variables to systemd/D-Bus started apps
+systemctl --user import-environment ELECTRON_OZONE_PLATFORM_HINT QT_QPA_PLATFORM GDK_BACKEND SDL_VIDEODRIVER \
+       MOZ_ENABLE_WAYLAND CLUTTER_BACKEND SAL_USE_VCLPLUGIN NO_AT_BRIDGE GTK_A11Y 2>/dev/null || true
 export XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=Hyprland XDG_CURRENT_DESKTOP=Hyprland DESKTOP_SESSION=hyprland
 [ -f /etc/profile ] && . /etc/profile
 [ -f "$HOME/.profile" ] && . "$HOME/.profile"
