@@ -20,10 +20,18 @@
 /* ---------------------------------------------------------------- config (same as the Electron version) */
 #define NUM_NODES 20
 #define SEG_LEN 34.0
-#define GRAVITY 0.55    /* was 0.72 (2026-11-30: more inertia) */
-#define ITERATIONS 4    /* was 6: fewer = looser, whippier */
-#define DAMPING 0.975   /* was 0.87: keeps 97.5% of its speed per frame, so the tip follows through ~300 px past your hand */
-#define CRACK_VEL 18.0
+/* feel (2026-11-30, graded in simulation, see vault note "Claude Whip"): 4 physics substeps per frame with the hand
+ * movement spread over them (rope stretch 23% -> 4%), mass tapering from 1 at the handle to 0.3 at the tip (the tip
+ * outruns the hand: 0.5x -> 1.54x hand speed), and air drag that depends on speed (keeps 98% of its speed per frame
+ * when fast, 85% when slow, so swings carry through but the dangling settles). */
+#define GRAVITY 1.0           /* px/frame^2 (was 0.55; heavier, 2026-11-30: flicks still crack, drags still not) */
+#define ITERATIONS 4          /* constraint passes per substep */
+#define SUBSTEPS 4
+#define TIP_MASS 0.3          /* relative to the handle end */
+#define DRAG_FAST 0.98        /* speed kept per frame when moving fast ... */
+#define DRAG_SLOW 0.85        /* ... and when slow */
+#define DRAG_VREF 8.0         /* px/frame where "fast" starts */
+#define CRACK_VEL 45.0        /* tip px/frame: a flick reaches ~77, a quick swing ~31, a drag ~24 */
 #define CRACK_FRAMES 10
 #define TYPE_GAP_MS 3000
 static const char *MESSAGES[] = {
@@ -50,7 +58,7 @@ static Buf bufs[2];
 /* ---------------------------------------------------------------- physics */
 typedef struct { double x, y, px, py; } Node;
 static Node nodes[NUM_NODES];
-static double mx = 960, my = 540;
+static double mx = 960, my = 540, pmx = 960, pmy = 540;   /* hand now / at the last frame */
 static int have_mouse;
 static int crack_timer; static double crack_x, crack_y;
 
@@ -58,28 +66,42 @@ static void init_nodes(void) {
     for (int i = 0; i < NUM_NODES; i++) nodes[i] = (Node){ mx, my + i * SEG_LEN, mx, my + i * SEG_LEN };
 }
 static void crack(double x, double y);
+typedef struct Win Win;
+static Win *target_at(double x, double y);
+static double inv_mass[NUM_NODES];
 static void physics(void) {
-    nodes[0] = (Node){ mx, my, mx, my };
-    for (int i = 1; i < NUM_NODES; i++) {
-        Node *n = &nodes[i];
-        double vx = (n->x - n->px) * DAMPING, vy = (n->y - n->py) * DAMPING;
-        n->px = n->x; n->py = n->y; n->x += vx; n->y += vy + GRAVITY;
-    }
-    for (int it = 0; it < ITERATIONS; it++) {
-        for (int i = 0; i < NUM_NODES - 1; i++) {
-            Node *a = &nodes[i], *b = &nodes[i + 1];
-            double dx = b->x - a->x, dy = b->y - a->y, d = sqrt(dx * dx + dy * dy); if (d < 0.001) d = 0.001;
-            double diff = (d - SEG_LEN) / d, ox = dx * diff * 0.5, oy = dy * diff * 0.5;
-            if (i) { a->x += ox; a->y += oy; }
-            b->x -= ox; b->y -= oy;
-        }
-        nodes[0].x = mx; nodes[0].y = my;
-    }
+    if (inv_mass[1] == 0) for (int i = 1; i < NUM_NODES; i++) inv_mass[i] = 1.0 / (1.0 - (1.0 - TIP_MASS) * i / (NUM_NODES - 1));
     Node *t = &nodes[NUM_NODES - 1];
-    double tvx = t->x - t->px, tvy = t->y - t->py, speed = sqrt(tvx * tvx + tvy * tvy);
+    double tx0 = t->x, ty0 = t->y;   /* tip at the start of the frame: crack speed is per frame */
+    double g = GRAVITY / (SUBSTEPS * SUBSTEPS);
+    for (int st = 1; st <= SUBSTEPS; st++) {
+        double hx = pmx + (mx - pmx) * st / SUBSTEPS, hy = pmy + (my - pmy) * st / SUBSTEPS;
+        nodes[0] = (Node){ hx, hy, hx, hy };
+        for (int i = 1; i < NUM_NODES; i++) {
+            Node *n = &nodes[i];
+            double vx = n->x - n->px, vy = n->y - n->py, v = sqrt(vx * vx + vy * vy) * SUBSTEPS;
+            double k = v / DRAG_VREF; if (k > 1) k = 1;
+            double d = pow(DRAG_SLOW + (DRAG_FAST - DRAG_SLOW) * k, 1.0 / SUBSTEPS);
+            n->px = n->x; n->py = n->y; n->x += vx * d; n->y += vy * d + g;
+        }
+        for (int it = 0; it < ITERATIONS; it++) {
+            for (int i = 0; i < NUM_NODES - 1; i++) {
+                Node *a = &nodes[i], *b = &nodes[i + 1];
+                double wa = i ? inv_mass[i] : 0, wb = inv_mass[i + 1], ws = wa + wb;
+                double dx = b->x - a->x, dy = b->y - a->y, dd = sqrt(dx * dx + dy * dy); if (dd < 0.001) dd = 0.001;
+                double c = (dd - SEG_LEN) / dd;
+                a->x += dx * c * wa / ws; a->y += dy * c * wa / ws;
+                b->x -= dx * c * wb / ws; b->y -= dy * c * wb / ws;
+            }
+            nodes[0].x = hx; nodes[0].y = hy;
+        }
+    }
+    pmx = mx; pmy = my;
+    double tvx = t->x - tx0, tvy = t->y - ty0, speed = sqrt(tvx * tvx + tvy * tvy);
     double hx = t->x - nodes[0].x, hy = t->y - nodes[0].y, hl = sqrt(hx * hx + hy * hy); if (hl < 1) hl = 1;
     double fwd = (tvx * hx + tvy * hy) / hl;
-    if (speed > CRACK_VEL && fwd > -2 && crack_timer <= 0) { crack_timer = CRACK_FRAMES; crack_x = t->x; crack_y = t->y; crack(t->x, t->y); }
+    /* cracks only count over a Claude Code window (2026-11-30): no sound or flash over the desktop */
+    if (speed > CRACK_VEL && fwd > -2 && crack_timer <= 0 && target_at(t->x, t->y)) { crack_timer = CRACK_FRAMES; crack_x = t->x; crack_y = t->y; crack(t->x, t->y); }
     if (crack_timer > 0) crack_timer--;
 }
 
@@ -120,7 +142,7 @@ static void line(double ax, double ay, double bx, double by, double w, int round
     poly(xy, 4, src);
     if (round) { circle(ax, ay, w / 2, src); circle(bx, by, w / 2, src); }
 }
-static double node_r(int i) { double t = (double)i / (NUM_NODES - 1); return 5.5 * (1 - t) + 0.8 * t; }
+static double node_r(int i) { double t = (double)i / (NUM_NODES - 1); return 7.5 * (1 - t) + 1.1 * t; }   /* thicker = heavier (was 5.5 .. 0.8) */
 
 static void draw_whip(void) {
     /* rope: outline pass, then fill + highlight (cartoon style) */
@@ -131,7 +153,7 @@ static void draw_whip(void) {
             double ra = node_r(i), rb = node_r(i + 1);
             double dx = b->x - a->x, dy = b->y - a->y, l = sqrt(dx * dx + dy * dy); if (l < 1) l = 1;
             double nx = -dy / l, ny = dx / l;
-            double ora = pass ? ra : ra + 2.2, orb = pass ? rb : rb + 2.2;
+            double ora = pass ? ra : ra + 2.6, orb = pass ? rb : rb + 2.6;
             double q[8] = { a->x + nx * ora, a->y + ny * ora, b->x + nx * orb, b->y + ny * orb,
                             b->x - nx * orb, b->y - ny * orb, a->x - nx * ora, a->y - ny * ora };
             if (!pass) { poly(q, 4, outline); circle(b->x, b->y, orb, outline); continue; }
@@ -150,12 +172,12 @@ static void draw_whip(void) {
     ux /= ul; uy /= ul;
     double x = nodes[0].x, y = nodes[0].y, hx = x - ux * 32, hy = y - uy * 32;
     pixman_image_t *c;
-    c = solid(20, 8, 0, 0.92); line(hx, hy, x, y, 16, 1, c); pixman_image_unref(c);
-    c = solid(0x9a, 0x4e, 0x18, 1); line(hx, hy, x, y, 11, 1, c); pixman_image_unref(c);
+    c = solid(20, 8, 0, 0.92); line(hx, hy, x, y, 21, 1, c); pixman_image_unref(c);
+    c = solid(0x9a, 0x4e, 0x18, 1); line(hx, hy, x, y, 15, 1, c); pixman_image_unref(c);
     for (int i = 0; i < 4; i++) {
         double t = (i + 1) / 5.0;
         c = i % 2 ? solid(0x8b, 0x4a, 0x18, 1) : solid(0x1a, 0x0a, 0x02, 1);
-        circle(hx + ux * 32 * t, hy + uy * 32 * t, 5.5, c); pixman_image_unref(c);
+        circle(hx + ux * 32 * t, hy + uy * 32 * t, 7.5, c); pixman_image_unref(c);
     }
     c = solid(0x1a, 0x0a, 0x02, 1); circle(hx, hy, 6, c); pixman_image_unref(c);
     c = solid(0xc8, 0x7a, 0x30, 1); circle(hx, hy, 3.5, c); pixman_image_unref(c);
@@ -249,7 +271,7 @@ static void make_wav(void) {   /* 120 ms noise burst, band-passed around 3.2 kHz
 }
 
 /* ---------------------------------------------------------------- targets: Claude Code terminals */
-typedef struct { char addr[64], cls[64], title[64]; int x, y, w, h, ws, hidden; } Win;
+struct Win { char addr[64], cls[64], title[64]; int x, y, w, h, ws, hidden; };
 static Win wins[128]; static int nwins;
 static int visible_ws[16], nvis;
 static void wins_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -332,7 +354,7 @@ static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_su
     (void)d; (void)s;
     wl_pointer_set_cursor(p, serial, NULL, 0, 0);   /* the whip is the cursor */
     mx = wl_fixed_to_double(x); my = wl_fixed_to_double(y);
-    if (!have_mouse) { have_mouse = 1; init_nodes(); }
+    if (!have_mouse) { have_mouse = 1; pmx = mx; pmy = my; init_nodes(); }
     if (!frame_pending) frame_render();
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) { (void)d; (void)p; (void)serial; (void)s; }
