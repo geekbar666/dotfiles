@@ -163,3 +163,44 @@ index 8f8c53b..5475dc5 100644
              Ok(EventResult::Consumed(None))
          } else {
              Err(ViewNotFound)
+diff --git a/src/ui/statusbar.rs b/src/ui/statusbar.rs
+index 1c26c56..9f756e4 100644
+--- a/src/ui/statusbar.rs
++++ b/src/ui/statusbar.rs
+@@ -123,8 +123,12 @@ impl View for StatusBar {
+             );
+         });
+ 
++        // local patch (2026-11-30): clickable previous / next around the play button
++        let (prev_icon, next_icon) = if self.use_nerdfont() { ("\u{f048} ", "\u{f051} ") } else { ("⏮ ", "⏭ ") };
+         printer.with_color(style, |printer| {
+-            printer.print((1, 1), self.playback_indicator());
++            printer.print((1, 1), prev_icon);
++            printer.print((4, 1), self.playback_indicator());
++            printer.print((7, 1), next_icon);
+         });
+ 
+         let updating = if !*self.library.is_done.read().unwrap() {
+@@ -195,7 +199,7 @@ impl View for StatusBar {
+ 
+         printer.with_color(style, |printer| {
+             if let Some(ref t) = self.queue.get_current() {
+-                printer.print((4, 1), &self.format_track(t));
++                printer.print((10, 1), &self.format_track(t));
+             }
+             printer.print((offset, 1), &right);
+         });
+@@ -264,7 +268,12 @@ impl View for StatusBar {
+                     self.spotify.set_volume(volume, true);
+                 }
+             } else if event == MouseEvent::Press(MouseButton::Left) {
+-                self.queue.toggleplayback();
++                // local patch: ⏮ at x 0-2, play/pause at 3-5, ⏭ at 6-8, elsewhere play/pause as before
++                match position.x {
++                    0..=2 => self.queue.previous(),
++                    6..=8 => self.queue.next(true),
++                    _ => self.queue.toggleplayback(),
++                }
+             }
+ 
+             EventResult::Consumed(None)
