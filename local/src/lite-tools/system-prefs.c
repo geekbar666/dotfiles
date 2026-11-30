@@ -101,6 +101,7 @@ static void apply_bar(void) {
     }
     spit(WAYBAR, t.s); free(t.s);
     free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "waybar"));
+    free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar"));   /* litebar re-reads these files */
 }
 static void apply_bar_font(void) {
     char *css = slurp(WAYBAR_CSS); if (!css) return;
@@ -117,7 +118,10 @@ static void apply_bar_font(void) {
         break;
     }
     free(css);
-    free(RUN(0, 5000, NULL, "pkill", "-x", "waybar")); BG("waybar");   /* full restart: quick reload doesn't re-apply fonts */
+    char *lb = RUN(0, 5000, NULL, "pgrep", "-x", "litebar");
+    if (lb && *lb) free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar"));   /* litebar reloads the font live */
+    else { free(RUN(0, 5000, NULL, "pkill", "-x", "waybar")); BG("waybar"); }   /* full restart: quick reload doesn't re-apply fonts */
+    free(lb);
 }
 static void apply_idle(void) {
     char d[16]; time_t now = time(NULL); strftime(d, sizeof d, "%Y-%m-%d", localtime(&now));
@@ -349,7 +353,7 @@ static void action(Item *it) {
     case A_NMTUI: suspend_run((char *const[]){ "nmtui", NULL }); break;
     case A_BT_TUI: suspend_run((char *const[]){ "bt-tui", NULL }); break;
     case A_SOUND_TUI: suspend_run((char *const[]){ "sound-tui", NULL }); break;
-    case A_BARTOGGLE: BG("pkill", "-USR1", "-x", "waybar"); break;
+    case A_BARTOGGLE: BG("ds", "bar-toggle"); break;
     case A_CLEARNOTIF: BG("makoctl", "dismiss", "-a"); break;
     }
 }

@@ -6,7 +6,8 @@
  * Tray: own StatusNotifierWatcher + host. Icons as raw pixels (Electron apps) or PNG from the theme; SVG-only icons
  * show the app's first letter (no SVG library on purpose). Right-click menus open in menu-tui, like File/Edit.
  * Layer namespace is "waybar" so dsh (popup placement) and Hyprland layer rules keep working.
- * SIGUSR1 = show/hide (ds bar-toggle). */
+ * Settings shared with System Preferences (which edits the waybar files): clock format and battery % from
+ * ~/.config/waybar/config.jsonc, font size from style.css. SIGUSR1 = show/hide (ds bar-toggle), SIGUSR2 = re-read them. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -37,7 +38,7 @@
 
 /* ---------------------------------------------------------------- look (from style.css) */
 #define BAR_H     26
-#define FONT      "JetBrainsMono Nerd Font:pixelsize=13:style=Medium"
+#define FONT      "JetBrainsMono Nerd Font:pixelsize=%d:style=Medium"
 #define C_FG      0xe6e6e6
 #define C_GREY    0x4d4d4d
 #define C_HOVER   0x1a1a1a
@@ -105,7 +106,8 @@ static enum { NET_WIFI, NET_ETH, NET_DOWN, NET_OFF } net = NET_DOWN;
 static enum { BT_ON, BT_CONN, BT_OFF, BT_NONE } bt = BT_NONE;
 static int vol = -1, muted;
 static int bat_cap = -1; static char bat_status[32];
-static char clock_text[64];
+static char clock_text[64], clock_fmt[64] = "%a %d %b  %I:%M %p";
+static int font_px = 13, bat_pct;
 static int net_dirty = 1, bt_dirty = 1;
 
 /* clickable areas from the last draw */
@@ -231,7 +233,8 @@ static void bat_text(char *out, size_t n) {
     static const char *ic[] = { "", "", "", "", "" };
     int i = bat_cap / 20; if (i > 4) i = 4; if (i < 0) i = 0;
     int chg = !strcmp(bat_status, "Charging") || !strcmp(bat_status, "Not charging");
-    snprintf(out, n, "%s%s", ic[i], chg ? " " : "");
+    char pct[16] = ""; if (bat_pct) snprintf(pct, sizeof pct, " %d%%", bat_cap);
+    snprintf(out, n, "%s%s%s", ic[i], chg ? " " : "", pct);
 }
 
 static void draw(void) {
@@ -536,9 +539,64 @@ static void bat_update(void) {
 }
 static void clock_update(void) {
     time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
-    char s[64]; strftime(s, sizeof s, "%a %d %b  %I:%M %p", &tm);
+    char s[64]; strftime(s, sizeof s, clock_fmt, &tm);
     if (strcmp(s, clock_text)) { snprintf(clock_text, sizeof clock_text, "%s", s); need_draw = 1; }
-    next_clock = now_ms() + (60 - tm.tm_sec) * 1000LL + 50;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    long long to_sec = 1000 - ts.tv_nsec / 1000000 + 20;
+    next_clock = now_ms() + (strstr(clock_fmt, "%S") ? to_sec : (59 - tm.tm_sec) * 1000LL + to_sec);
+}
+
+/* ---------------------------------------------------------------- settings (from the waybar files) */
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "re"); if (!f) return NULL;
+    char *b = NULL; size_t n = 0; FILE *m = open_memstream(&b, &n);
+    char tmp[4096]; size_t k;
+    while ((k = fread(tmp, 1, sizeof tmp, f)) > 0) fwrite(tmp, 1, k, m);
+    fclose(f); fclose(m); return b;
+}
+/* value of "key": "..." inside the block that starts with "block": { */
+static int json_get(const char *txt, const char *block, const char *key, char *out, size_t n) {
+    char pat[64]; snprintf(pat, sizeof pat, "\"%s\": {", block);
+    const char *b = strstr(txt, pat); if (!b) return 0;
+    const char *e = strstr(b, "\n    }");
+    snprintf(pat, sizeof pat, "\"%s\": \"", key);
+    const char *k = strstr(b, pat); if (!k || (e && k > e)) return 0;
+    k += strlen(pat);
+    const char *q = strchr(k, '"'); if (!q) return 0;
+    snprintf(out, n, "%.*s", (int)(q - k), k);
+    return 1;
+}
+static void font_load(void) {
+    char name[128]; snprintf(name, sizeof name, FONT, font_px);
+    const char *names[] = { name };
+    struct fcft_font *f = fcft_from_name(1, names, NULL);
+    if (f) { if (font) fcft_destroy(font); font = f; }
+}
+static void settings_load(void) {
+    char path[1024], v[128]; const char *home = getenv("HOME");
+    snprintf(path, sizeof path, "%s/.config/waybar/config.jsonc", home);
+    char *t = slurp(path);
+    if (t) {
+        if (json_get(t, "clock", "format", v, sizeof v) && !strncmp(v, "{:", 2)) {
+            size_t l = strlen(v); if (l > 3 && v[l - 1] == '}') { v[l - 1] = 0; snprintf(clock_fmt, sizeof clock_fmt, "%s", v + 2); }
+        }
+        bat_pct = json_get(t, "battery", "format", v, sizeof v) && strstr(v, "{capacity}");
+        free(t);
+    }
+    snprintf(path, sizeof path, "%s/.config/waybar/style.css", home);
+    int px = font_px;
+    if ((t = slurp(path))) {
+        for (char *p = t; (p = strchr(p, '*')); p++) {   /* first `* { ... font-size: Npx` */
+            char *q = p + 1; while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+            if (*q != '{') continue;
+            char *end = strchr(q, '}'), *f = strstr(q, "font-size:");
+            if (!f || (end && f > end)) continue;
+            px = atoi(f + 10); break;
+        }
+        free(t);
+    }
+    if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
+    clock_text[0] = 0; clock_update(); need_draw = 1;
 }
 
 /* ---------------------------------------------------------------- app name (Hyprland), like bar-appname */
@@ -1040,6 +1098,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
+            else if (si.ssi_signo == SIGUSR2) settings_load();
             else exit(0);
         }
     }
@@ -1058,14 +1117,13 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
 }
 
 int main(void) {
-    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGUSR1); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGUSR1); sigaddset(&ss, SIGUSR2); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
     sigprocmask(SIG_BLOCK, &ss, NULL);
     sigfd = signalfd(-1, &ss, SFD_CLOEXEC | SFD_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
 
     fcft_init(FCFT_LOG_COLORIZE_NEVER, false, FCFT_LOG_CLASS_ERROR);
-    const char *names[] = { FONT };
-    font = fcft_from_name(1, names, NULL);
+    settings_load();
     if (!font) { fprintf(stderr, "litebar: font not found\n"); return 1; }
 
     dpy = wl_display_connect(NULL);
@@ -1098,7 +1156,7 @@ int main(void) {
     pa_mainloop_set_poll_func(pml, poll_cb, NULL);
     pa_connect();
 
-    clock_update(); bat_update(); next_bat = now_ms() + 5000;
+    bat_update(); next_bat = now_ms() + 5000;
     hypr_init();
 
     for (;;) {
