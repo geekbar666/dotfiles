@@ -2,7 +2,7 @@
  * litebar records every notification (it watches the D-Bus Notify calls) to ~/.local/state/lite/notifications.tsv:
  *   epoch \t app \t summary \t body      (one per line, oldest first)
  * This lists them newest first: app · time, summary, body (wrapped, max 3 lines). Scroll with the wheel or j/k,
- * "Clear All" (click it, or c) empties the history. Opening marks everything as read (…/notifications.seen) and
+ * "Clear All" (click it, or c) empties the history; the × at the end of each header line removes just that one. Opening marks everything as read (…/notifications.seen) and
  * tells litebar (SIGUSR2) so the bell goes back to the outline icon. */
 #include "lt.h"
 #include <sys/stat.h>
@@ -10,15 +10,16 @@
 typedef struct { long long t; char *app, *sum, *body; } Notif;
 static Notif *ns; static int nn;
 static char path[512], seen[512];
-static int top, btn_hover;   /* first visible list line; mouse over Clear All */
+static int top, btn_hover, x_hover = -1;   /* first visible list line; mouse over Clear All; entry whose × is hovered */
 static time_t loaded_mtime = -1;
 
 /* the list as screen lines */
-typedef struct { char *s; int a; } Line;
+typedef struct { char *s; int a, ent, hdr; } Line;   /* ent = index into ns, hdr = its first line (has the ×) */
+static int cur_ent;
 static Line *ls; static int nl, lcap;
 static void addline(const char *s, int a) {
     if (nl == lcap) { lcap = lcap ? lcap * 2 : 64; ls = xrealloc(ls, lcap * sizeof *ls); }
-    ls[nl].s = xstrdup(s); ls[nl].a = a; nl++;
+    ls[nl].s = xstrdup(s); ls[nl].a = a; ls[nl].ent = cur_ent; ls[nl].hdr = 0; nl++;
 }
 
 static void load(void) {
@@ -75,16 +76,17 @@ static void build(void) {
     nl = 0;
     int w = W - 4;
     for (int i = nn - 1; i >= 0; i--) {
-        Notif *x = &ns[i];
+        Notif *x = &ns[i]; cur_ent = i;
         char t[64], head[512], c[512]; when(x->t, t, sizeof t);
-        snapf(head, sizeof head, "%s", *x->app ? x->app : "notification");
-        int room = w - u8len(t) - 2; if (room < 4) room = 4;
-        cut(c, sizeof c, head, room);
-        char line[700]; fit(line, sizeof line, c, w - u8len(t)); snapf(head, sizeof head, "%s%s", line, t);
-        addline(head, A_GREY);
+        const char *app = *x->app && strcmp(x->app, "notify-send") ? x->app : "System";
+        int hw = w - 3;   /* leave "  ×" at the end */
+        int room = hw - u8len(t) - 2; if (room < 4) room = 4;
+        cut(c, sizeof c, app, room);
+        char line[700]; fit(line, sizeof line, c, hw - u8len(t)); snapf(head, sizeof head, "%s%s", line, t);
+        addline(head, A_GREY); ls[nl - 1].hdr = 1;
         if (*x->sum) wrap(x->sum, w, 2, A_BOLD);
         if (*x->body) wrap(x->body, w, 3, 0);
-        if (i) addline("", 0);
+        if (i) { addline("", 0); ls[nl - 1].ent = -1; }
     }
 }
 static int list_h(void) { return H - 4; }   /* rows 1..H-4: list, H-3: gap, H-2: Clear All */
@@ -95,6 +97,7 @@ static void clamp_top(void) {
 }
 
 static const char *BTN = " Clear All ";
+static int x_col(void) { return W - 3; }
 static int btn_x(void) { return W - 2 - u8len(BTN); }
 static void draw(void) {
     clr(); frame(" Notifications ", nn ? " scroll  c clear  q quit " : " q quit ");
@@ -104,7 +107,11 @@ static void draw(void) {
         flush(); return;
     }
     clamp_top();
-    for (int y = 0; y < list_h() && top + y < nl; y++) putn(1 + y, 2, ls[top + y].s, ls[top + y].a, W - 4);
+    for (int y = 0; y < list_h() && top + y < nl; y++) {
+        Line *l = &ls[top + y];
+        putn(1 + y, 2, l->s, l->a, W - 4);
+        if (l->hdr) put(1 + y, x_col(), "×", x_hover == l->ent ? A_REV | A_BOLD : A_GREY);   /* remove this one */
+    }
     if (nl > list_h()) {   /* scrollbar on the right edge */
         int lh = list_h(), th = lh * lh / nl; if (th < 1) th = 1;
         int ty = (lh - th) * top / (nl - lh);
@@ -120,6 +127,13 @@ static void tell_bar(void) { free(RUN(0, 2000, NULL, "pkill", "-USR2", "-x", "li
 static void mark_read(void) {
     char b[32]; snapf(b, sizeof b, "%lld\n", (long long)time(NULL)); spit(seen, b);
     tell_bar();
+}
+static void remove_one(int ent) {   /* rewrite the file without entry ent */
+    if (ent < 0 || ent >= nn) return;
+    Str b = {0};
+    for (int i = 0; i < nn; i++) if (i != ent) sprintf_(&b, "%lld\t%s\t%s\t%s\n", ns[i].t, ns[i].app, ns[i].sum, ns[i].body);
+    spit(path, b.s ? b.s : ""); free(b.s);
+    int keep = top; load(); build(); top = keep; x_hover = -1; tell_bar();
 }
 static void clear_all(void) {
     spit(path, "");
@@ -151,12 +165,18 @@ int main(void) {
         else if (k == 'c' && nn) clear_all();
         else if (k == K_MOUSE) {
             int b = m_btn & ~(4 | 8 | 16 | 32);   /* drop modifier + motion bits */
-            if (m_btn == 64) top -= 3;
-            else if (m_btn == 65) top += 3;
+            if (b == 64) top -= 3;          /* wheel up */
+            else if (b == 65) top += 3;     /* wheel down */
             else {
+                int click = b == 0 && m_press && !(m_btn & 32);
                 int on = nn && m_y == H - 2 && m_x >= btn_x() && m_x < btn_x() + u8len(BTN);
                 btn_hover = on;
-                if (on && b == 0 && m_press && !(m_btn & 32)) clear_all();
+                if (on && click) { clear_all(); continue; }
+                /* × of an entry: its header line, a little target around the glyph */
+                int li = top + m_y - 1, xe = -1;
+                if (m_y >= 1 && m_y <= list_h() && li < nl && ls[li].hdr && m_x >= x_col() - 1 && m_x <= x_col() + 1) xe = ls[li].ent;
+                x_hover = xe;
+                if (xe >= 0 && click) remove_one(xe);
             }
         }
     }
