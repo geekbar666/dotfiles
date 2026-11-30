@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """wall-thumb IMAGE WIDTH HEIGHT: print the path of a cached sixel thumbnail of IMAGE
 (cropped to fill WIDTHxHEIGHT px), making it first if it is missing or older than IMAGE.
-Used by system-prefs (Wallpaper preview, 2026-11-30). Cache: ~/.cache/lite/wall-thumbs/"""
-import os, sys, hashlib
+wall-thumb --all DIR WIDTH HEIGHT: make every missing thumbnail for the pictures in DIR.
+Used by system-prefs (Wallpaper preview, 2026-11-30).
+Cache: ~/.cache/lite/wall-thumbs/<file name>-WxH.six (system-prefs reads it directly when it is fresh)."""
+import os, sys
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -42,22 +44,36 @@ def sixel(img):
     return ''.join(out)
 
 
-def main():
-    if len(sys.argv) != 4:
-        sys.exit(__doc__)
-    src, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-    cache = os.path.expanduser('~/.cache/lite/wall-thumbs')
-    os.makedirs(cache, exist_ok=True)
-    key = hashlib.sha1(os.path.abspath(src).encode()).hexdigest()[:16]
-    dst = os.path.join(cache, '%s-%dx%d.six' % (key, w, h))
+CACHE = os.path.expanduser('~/.cache/lite/wall-thumbs')
+EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
+
+
+def thumb(src, w, h):
+    dst = os.path.join(CACHE, '%s-%dx%d.six' % (os.path.basename(src), w, h))
     if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
         img = Image.open(src).convert('RGB')
         img = ImageOps.fit(img, (w, h), Image.LANCZOS)
-        tmp = dst + '.tmp'
+        tmp = dst + '.%d.tmp' % os.getpid()   # two runs at once (--all + one picture) don't clash
         with open(tmp, 'w') as f:
             f.write(sixel(img))
         os.replace(tmp, dst)
-    print(dst)
+    return dst
+
+
+def main():
+    os.makedirs(CACHE, exist_ok=True)
+    if len(sys.argv) == 5 and sys.argv[1] == '--all':
+        d, w, h = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+        for n in sorted(os.listdir(d)):
+            if n.lower().endswith(EXTS):
+                try:
+                    thumb(os.path.join(d, n), w, h)
+                except Exception:
+                    pass
+        return
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    print(thumb(sys.argv[1], int(sys.argv[2]), int(sys.argv[3])))
 
 
 if __name__ == '__main__':

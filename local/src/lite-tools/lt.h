@@ -172,6 +172,14 @@ static void job_read(Job *j) {
         return;
     }
 }
+static void job_cancel(Job *j) {   /* stop a running job and forget its output (2026-11-30) */
+    if (!j->active) { j->done = 0; return; }
+    kill(-j->pid, SIGKILL);
+    if (j->fd >= 0) close(j->fd);
+    int st; while (waitpid(j->pid, &st, 0) < 0 && errno == EINTR);
+    for (int i = 0; i < MAXJOBS; i++) if (jobs[i] == j) jobs[i] = NULL;
+    j->fd = -1; j->active = 0; j->done = 0;
+}
 static void jobs_kill(void) { for (int i = 0; i < MAXJOBS; i++) if (jobs[i]) kill(-jobs[i]->pid, SIGKILL); }
 
 /* ------------------------------------------------------------------ JSON walker

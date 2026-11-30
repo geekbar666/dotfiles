@@ -425,7 +425,16 @@ static void about(int x, int wd, int top, int hgt) {
 }
 /* Wallpaper preview (2026-11-30): a thumbnail of the highlighted wallpaper (level 2) or the current one (level 1),
  * as a sixel image made and cached by ~/.local/bin/wall-thumb, drawn by lt.h's overlay at the end of each frame. */
-static char *wall_six, wall_key[2300];
+static char *wall_six, wall_key[2300], job_key[2300];
+static Job wall_job;
+static int wall_all_started;
+/* fresh cached thumbnail? -> its contents (read straight away, no process) */
+static char *wall_cached(const char *name, const char *path, int w, int h) {
+    char c[2600]; snapf(c, sizeof c, "%s/.cache/lite/wall-thumbs/%s-%dx%d.six", HOME_, name, w, h);
+    struct stat a, b;
+    if (stat(c, &a) || stat(path, &b) || a.st_mtime < b.st_mtime) return NULL;
+    return slurp(c);
+}
 static int wall_preview(Item *it, int x, int wd, int top, int hgt) {
     char name[300] = "";
     if (level == 2) { if (curs[2] < it->nopts) snapf(name, sizeof name, "%s", it->opts[curs[2]]); }
@@ -433,17 +442,33 @@ static int wall_preview(Item *it, int x, int wd, int top, int hgt) {
     int cw, ch; tui_cellpx(&cw, &ch);
     int wpx = (wd - 2) * cw, hpx = wpx * 9 / 16, irows = (hpx + ch - 1) / ch;
     if (!name[0] || irows + 4 > hgt) return 0;
-    char path[2048], key[2300]; snapf(path, sizeof path, "%s/%s", WALLS, name);
+    char path[2048], key[2300], ws[16], hs[16]; snapf(path, sizeof path, "%s/%s", WALLS, name);
     snapf(key, sizeof key, "%s %dx%d", path, wpx, hpx);
-    if (strcmp(key, wall_key)) {   /* new picture or size: ask wall-thumb (cached after the first time) */
-        free(wall_six); wall_six = NULL; snapf(wall_key, sizeof wall_key, "%s", key);
-        char ws[16], hs[16]; snapf(ws, sizeof ws, "%d", wpx); snapf(hs, sizeof hs, "%d", hpx);
-        int rc; char *out = RUN(0, 10000, &rc, "wall-thumb", path, ws, hs);
-        if (out && rc == 0) wall_six = slurp(trim(out));
-        free(out);
+    snapf(ws, sizeof ws, "%d", wpx); snapf(hs, sizeof hs, "%d", hpx);
+    if (!wall_all_started) {   /* once: make every missing thumbnail in the background, at low priority */
+        wall_all_started = 1;
+        BG("nice", "-n", "15", "wall-thumb", "--all", WALLS, ws, hs);
+    }
+    if (strcmp(key, wall_key)) {
+        /* the picture to show changed: drop the old one, use the cache if it's there, else make it in the background.
+         * A job for a picture we've already moved past is killed, so fast scrolling never waits (2026-11-30). */
+        free(wall_six); wall_six = wall_cached(name, path, wpx, hpx);
+        if (wall_six) { snapf(wall_key, sizeof wall_key, "%s", key); job_cancel(&wall_job); job_key[0] = 0; }
+        else {
+            if (wall_job.done && !strcmp(job_key, key)) {   /* our job finished */
+                wall_job.done = 0;
+                if (wall_job.rc == 0) wall_six = slurp(trim(wall_job.out.s));
+                snapf(wall_key, sizeof wall_key, "%s", key);   /* also on failure: don't retry on every frame */
+            } else if (strcmp(job_key, key) || (!wall_job.active && !wall_job.done)) {
+                job_cancel(&wall_job);
+                snapf(job_key, sizeof job_key, "%s", key);
+                JOB(&wall_job, "wall-thumb", path, ws, hs);
+            }
+        }
     }
     int y = top + 1;
-    if (wall_six) { lt_ov = wall_six; lt_ov_y = y; lt_ov_x = x + 1; }
+    if (wall_six && !strcmp(key, wall_key)) { lt_ov = wall_six; lt_ov_y = y; lt_ov_x = x + 1; }
+    else putn(y + irows / 2, x + 1 + (wd - 2 - 10) / 2, strcmp(key, wall_key) ? "loading…" : "no preview", A_GREY, wd - 1);
     y += irows + 1;
     putn(y++, x + 1, name, A_BOLD, wd - 1);
     Val v;
