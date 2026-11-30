@@ -297,8 +297,13 @@ static void send_key(const char *addr, const char *mods, const char *key) {
     hyprf("dispatch hl.dsp.send_shortcut({ mods = '%s', key = '%s', window = 'address:%s' })", mods, key, addr);
 }
 static void type_message(const char *addr) {   /* in a child: Esc (interrupt), the message, Enter */
+    /* pick the message here, before forking: a child's rand() never advances the parent's state, so picking it in
+     * the child gave the same "random" message every time (bug fixed 2026-11-30) */
+    static int last = -1; int n = (int)(sizeof MESSAGES / sizeof *MESSAGES), i;
+    do i = rand() % n; while (i == last && n > 1);
+    last = i;
+    const char *msg = MESSAGES[i];
     pid_t p = fork(); if (p) return;
-    const char *msg = MESSAGES[rand() % (int)(sizeof MESSAGES / sizeof *MESSAGES)];
     send_key(addr, "", "Escape");
     for (const char *c = msg; *c; c++) {
         char k[2] = { (char)tolower((unsigned char)*c), 0 };
