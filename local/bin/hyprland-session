@@ -1,6 +1,8 @@
 #!/bin/sh
 # Starts Hyprland from greetd the same way SDDM's wayland-session script did (2026-11-29):
 # load /etc/profile + ~/.profile (adds ~/.local/bin to PATH), then a fish login shell runs start-hyprland.
+# NO_AT_BRIDGE / GTK_A11Y: apps skip the accessibility bus (at-spi), 2026-11-29. Undo: remove both + systemctl --user unmask at-spi-dbus-bus.service
+export NO_AT_BRIDGE=1 GTK_A11Y=none
 export XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=Hyprland XDG_CURRENT_DESKTOP=Hyprland DESKTOP_SESSION=hyprland
 [ -f /etc/profile ] && . /etc/profile
 [ -f "$HOME/.profile" ] && . "$HOME/.profile"
