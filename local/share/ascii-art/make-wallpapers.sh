@@ -1,12 +1,12 @@
 #!/bin/sh
 # Rebuild the ASCII-art wallpapers in ~/Pictures/Wallpapers from the paintings here.
 # Colour: --match --match-ink --fit-pct 97 = closest to the original (graded 2026-11-30, see vault note).
-# Grid: 6x12 cells = exactly 320x90 characters on 1920x1080; the 24px bar covers rows 1-2.
+# Grid: 4x8 cells = exactly 480x135 characters on 1920x1080; the 24px bar covers rows 1-3 (was 6x12 until 2026-11-30).
 # name  focus  extra ascii-wall options   (see: ascii-wall --help)
 cd "$(dirname "$0")"
 while read -r name focus extra; do
   [ -z "$name" ] && continue
-  ascii-wall --match --match-ink --fit-pct 97 --focus "$focus" $extra "$name.jpg" "$HOME/Pictures/Wallpapers/ascii-$name.png" &
+  ascii-wall --cell 4x8 --match --match-ink --fit-pct 97 --focus "$focus" $extra "$name.jpg" "$HOME/Pictures/Wallpapers/ascii-$name.png" &
 done <<'LIST'
 rembrandt-night-watch 0.55 --trim=0.01
 leonardo-last-supper 0.6 --trim=0.01
