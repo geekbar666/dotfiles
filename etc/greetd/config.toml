@@ -1,6 +1,7 @@
 # greetd replaces SDDM (2026-11-29). hyprlock (started by hyprland.lua) is the real login screen.
+# NOTE: greetd does not use real TOML: no comments at the end of a line (broke boot 2026-11-29)
 [terminal]
-vt = 7   # Debian default; keeps clear of the text consoles (Ctrl+Alt+F2 etc.)
+vt = 7
 
 # boot: log YOUR_USER straight into Hyprland (runs once per boot)
 [initial_session]
