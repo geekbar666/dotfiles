@@ -2,8 +2,11 @@
  * Same layout, colours, font and clicks as ~/.config/waybar (config.jsonc + style.css).
  * Hover panels (2026-11-30), like waybar's tooltips: battery (% · time left, one line, like waybar), Wi-Fi (network, signal, IP), Bluetooth (connected devices), sound (output, volume),
  * clock (month calendar, today inverted), tray icons (app title).
- * Bell (2026-11-30): records every notification (D-Bus monitor on Notify) to ~/.local/state/lite/notifications.tsv;
- * filled bell = unread, hover = newest one, click = notif-tui (history, Clear All). SIGUSR2 also re-reads it.
+ * Notifications (2026-11-30): litebar is the notification daemon (org.freedesktop.Notifications, replaces mako).
+ * Pop-ups top-right, black cards with a real × (close), text only (no app icons); click the card = default action.
+ * Every notification is also appended to ~/.local/state/lite/notifications.tsv for the bell (filled = unread,
+ * hover = newest, click = notif-tui). DND = file ~/.local/state/lite/dnd. SIGUSR2 re-reads history + DND,
+ * SIGRTMIN+1 dismisses all pop-ups (notif-tui does that when it opens).
  *   left : logo · app name · File Edit View Window Help      right: tray · wifi · bluetooth · sound · battery · clock
  * Libraries: wayland-client + wlr-layer-shell, fcft + pixman (shared with the foot server), sd-bus (libsystemd),
  * libpulse (volume, declared by hand below, no -dev package needed), libpng (tray icons from the icon theme).
@@ -120,15 +123,15 @@ static char clock_text[64], clock_fmt[64] = "%a %d %b  %I:%M %p";
 static int font_px = 13, bat_pct;
 static int net_dirty = 1, bt_dirty = 1;
 /* notification history (bell) */
-static sd_bus *monbus;
 static char notif_path[512], notif_seen_path[512];
-static int notif_count, notif_unread, notif_dnd;   /* dnd = mako's do-not-disturb mode (bell with a slash) */
+static int notif_count, notif_unread, notif_dnd;   /* dnd = Do Not Disturb (bell with a slash) */
 
 /* clickable areas from the last draw */
 enum { A_LOGO, A_APP, A_FILE, A_EDIT, A_VIEW, A_WINDOW, A_HELP, A_TRAY, A_NET, A_BT, A_VOL, A_BAT, A_BELL, A_CLOCK };
 typedef struct { int x0, x1, kind, idx; } Area;
 static Area areas[64]; static int nareas;
 static int ptr_x = -1, ptr_in, hover = -1;
+static int ptr_on_np;   /* pointer is over the notification pop-ups, not the bar */
 /* hover panel (battery details): its own layer surface under the bar, pointer passes through it */
 static void tip_hide(void);
 static int popup_open;   /* a bar menu/popup (ds-popup window) has focus: no hover panels */
@@ -330,11 +333,11 @@ static void draw(void) {
 }
 
 /* ---------------------------------------------------------------- tray icons */
-static pixman_image_t *scale_icon(uint32_t *argb, int sw, int sh) {
+static pixman_image_t *scale_icon_sz(uint32_t *argb, int sw, int sh, int size) {
     pixman_image_t *src = pixman_image_create_bits(PIXMAN_a8r8g8b8, sw, sh, argb, sw * 4);
-    pixman_image_t *dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, TRAY_ICON, TRAY_ICON, NULL, TRAY_ICON * 4);
+    pixman_image_t *dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, size, size, NULL, size * 4);
     int big = sw > sh ? sw : sh;
-    double f = (double)big / TRAY_ICON;   /* source pixels per output pixel */
+    double f = (double)big / size;   /* source pixels per output pixel */
     int dw = (int)(sw / f + 0.5), dh = (int)(sh / f + 0.5);
     if (f != 1.0) {
         pixman_transform_t t;
@@ -346,10 +349,11 @@ static pixman_image_t *scale_icon(uint32_t *argb, int sw, int sh) {
         pixman_image_set_filter(src, PIXMAN_FILTER_SEPARABLE_CONVOLUTION, p, n);
         free(p);
     }
-    pixman_image_composite32(PIXMAN_OP_SRC, src, NULL, dst, 0, 0, 0, 0, (TRAY_ICON - dw) / 2, (TRAY_ICON - dh) / 2, dw, dh);
+    pixman_image_composite32(PIXMAN_OP_SRC, src, NULL, dst, 0, 0, 0, 0, (size - dw) / 2, (size - dh) / 2, dw, dh);
     pixman_image_unref(src);
     return dst;
 }
+static pixman_image_t *scale_icon(uint32_t *argb, int sw, int sh) { return scale_icon_sz(argb, sw, sh, TRAY_ICON); }
 static void premul(uint32_t *px, size_t n) {
     for (size_t i = 0; i < n; i++) {
         uint32_t p = px[i], a = p >> 24;
@@ -358,17 +362,18 @@ static void premul(uint32_t *px, size_t n) {
         px[i] = a << 24 | r << 16 | g << 8 | b;
     }
 }
-static pixman_image_t *load_png(const char *path) {
+static pixman_image_t *load_png_sz(const char *path, int size) {
     png_image im; memset(&im, 0, sizeof im); im.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_file(&im, path)) return NULL;
     im.format = PNG_FORMAT_BGRA;   /* = native a8r8g8b8 on little endian */
     uint32_t *px = malloc(PNG_IMAGE_SIZE(im));
     if (!px || !png_image_finish_read(&im, NULL, px, 0, NULL)) { free(px); png_image_free(&im); return NULL; }
     premul(px, (size_t)im.width * im.height);
-    pixman_image_t *r = scale_icon(px, im.width, im.height);
+    pixman_image_t *r = scale_icon_sz(px, im.width, im.height, size);
     free(px);
     return r;
 }
+static pixman_image_t *load_png(const char *path) { return load_png_sz(path, TRAY_ICON); }
 static int exists(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode); }
 /* find a PNG for an icon name: IconThemePath (recursively), the themes, pixmaps. Smallest size >= 16 wins. */
 static int find_in_dir(const char *dir, const char *name, char *out, size_t n, int depth) {
@@ -385,6 +390,7 @@ static int find_in_dir(const char *dir, const char *name, char *out, size_t n, i
     closedir(d);
     return found;
 }
+static int icon_big;   /* 1: prefer 48px and up (notification icons) */
 static int find_icon(const char *name, const char *theme_path, char *out, size_t n) {
     if (!name || !*name) return 0;
     if (name[0] == '/') { if (strstr(name, ".png") && exists(name)) { snprintf(out, n, "%s", name); return 1; } return 0; }
@@ -396,7 +402,9 @@ static int find_icon(const char *name, const char *theme_path, char *out, size_t
     snprintf(roots[2], 512, "%s/.local/share/flatpak/exports/share/icons", home);
     snprintf(roots[3], 512, "/var/lib/flatpak/exports/share/icons");
     static const char *themes[] = { "Adwaita", "hicolor" };
-    static const char *sizes[] = { "16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128", "256x256", "512x512" };
+    static const char *small_first[] = { "16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128", "256x256", "512x512" };
+    static const char *big_first[] = { "48x48", "64x64", "128x128", "256x256", "512x512", "32x32", "24x24", "22x22", "16x16" };
+    const char **sizes = icon_big ? big_first : small_first;
     static const char *cats[] = { "apps", "status", "panel", "devices", "legacy", "actions" };
     char p[1024];
     for (int s = 0; s < 9; s++) for (int r = 0; r < 4; r++) for (int t = 0; t < 2; t++) for (int c = 0; c < 6; c++) {
@@ -1007,15 +1015,12 @@ static void notif_load(void) {   /* count entries and unread ones (newer than th
     if (f) fclose(f);
     if (c != notif_count || u != notif_unread) { notif_count = c; notif_unread = u; need_draw = 1; }
 }
-static void dnd_load(void) {
-    char o[256] = ""; FILE *f = popen("makoctl mode 2>/dev/null", "r");
-    if (f) { size_t k = fread(o, 1, sizeof o - 1, f); o[k] = 0; pclose(f); }
-    int d = strstr(o, "do-not-disturb") != NULL;
+static char dnd_path[512];
+static void dnd_load(void) {   /* Do Not Disturb = the file ~/.local/state/lite/dnd exists */
+    int d = access(dnd_path, F_OK) == 0;
     if (d != notif_dnd) { notif_dnd = d; need_draw = 1; }
 }
-static void notif_record(sd_bus_message *m) {
-    const char *app = "", *icon = "", *sum = "", *body = ""; uint32_t rid = 0;
-    if (sd_bus_message_read(m, "susss", &app, &rid, &icon, &sum, &body) < 0) return;
+static void notif_record(const char *app, const char *sum, const char *body) {
     char a[128], su[512], bo[1024];
     snprintf(a, sizeof a, "%s", app ? app : ""); snprintf(su, sizeof su, "%s", sum ? sum : ""); snprintf(bo, sizeof bo, "%s", body ? body : "");
     notif_clean(a); notif_clean(su); notif_clean(bo);
@@ -1040,32 +1045,341 @@ static void notif_init(void) {
     snprintf(dir, sizeof dir, "%s/.local/state/lite", h); mkdir(dir, 0755);
     snprintf(notif_path, sizeof notif_path, "%s/notifications.tsv", dir);
     snprintf(notif_seen_path, sizeof notif_seen_path, "%s/notifications.seen", dir);
+    snprintf(dnd_path, sizeof dnd_path, "%s/dnd", dir);
     notif_load();
-    /* a second session-bus connection that only watches Notify calls (like `busctl monitor`) */
-    const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS"); char ab[256];
-    if (!addr || !*addr) { const char *rt = getenv("XDG_RUNTIME_DIR"); snprintf(ab, sizeof ab, "unix:path=%s/bus", rt ? rt : "/run/user/1000"); addr = ab; }
-    if (sd_bus_new(&monbus) < 0) { monbus = NULL; return; }
-    sd_bus_set_monitor(monbus, 1); sd_bus_set_bus_client(monbus, 1); sd_bus_set_address(monbus, addr);
-    if (sd_bus_start(monbus) < 0) { sd_bus_unref(monbus); monbus = NULL; return; }
-    sd_bus_message *call = NULL;
-    sd_bus_message_new_method_call(monbus, &call, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Monitoring", "BecomeMonitor");
-    sd_bus_message_append(call, "as", 1, "type='method_call',interface='org.freedesktop.Notifications',member='Notify'");
-    sd_bus_message_append(call, "u", 0);
-    sd_bus_error e = SD_BUS_ERROR_NULL;
-    int r = sd_bus_call(monbus, call, 0, &e, NULL);
-    sd_bus_message_unref(call); sd_bus_error_free(&e);
-    if (r < 0) { fprintf(stderr, "litebar: notification monitor: %s\n", strerror(-r)); sd_bus_unref(monbus); monbus = NULL; }
 }
-static void notif_process(void) {
-    if (!monbus) return;
-    for (;;) {
-        sd_bus_message *m = NULL;
-        int r = sd_bus_process(monbus, &m);
-        if (r < 0) { sd_bus_unref(monbus); monbus = NULL; return; }
-        if (m) { if (sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "Notify")) notif_record(m); sd_bus_message_unref(m); }
-        if (r == 0) return;
+
+/* ---------------------------------------------------------------- notification pop-ups (replaces mako) */
+#define NP_W 360
+#define NP_PX 14          /* padding left/right */
+#define NP_PY 12          /* padding top/bottom */
+#define NP_GAP 10
+#define NP_ICON 40
+#define NP_MAX 4          /* visible at once; the rest wait */
+#define NP_TIMEOUT 5000
+#define NP_X "\U000f0156"   /* nf-md-close: the pop-up's × */
+typedef struct { char *s; int bold, dim; } NLine;
+typedef struct {
+    uint32_t id; char app[128];
+    NLine lines[8]; int nlines;
+    int has_default, critical, h;
+    long long expire;     /* 0 = never */
+    pixman_image_t *icon;
+} Pop;
+static Pop *pops[64]; static int npops;   /* newest first */
+static uint32_t np_next_id = 1;
+static struct wl_surface *np_surf; static struct zwlr_layer_surface_v1 *np_ls;
+static int np_configured, np_w, np_h, np_dirty, np_busy;
+static struct wl_buffer *np_wb; static void *np_data; static size_t np_size;
+static int np_in, np_px, np_py, np_hover = -1, np_xhover = -1;
+static struct fcft_font *font_bold;
+static void bold_load(void) {
+    if (font_bold) return;
+    char nm[128]; snprintf(nm, sizeof nm, "JetBrainsMono Nerd Font:pixelsize=%d:style=Bold", font_px);
+    const char *names[] = { nm };
+    font_bold = fcft_from_name(1, names, NULL);
+}
+static int np_lh(void) { return font->height + 3; }
+
+/* body text: drop markup tags, decode the common entities */
+static void strip_markup(const char *in, char *out, size_t n) {
+    size_t k = 0;
+    for (const char *p = in; *p && k < n - 1; ) {
+        if (*p == '<') { const char *e = strchr(p, '>'); if (e) { p = e + 1; continue; } }
+        if (*p == '&') {
+            static const struct { const char *e, *c; } ent[] = { { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&apos;", "'" }, { "&#39;", "'" }, { "&nbsp;", " " } };
+            int hit = 0;
+            for (size_t i = 0; i < sizeof ent / sizeof *ent; i++) { size_t l = strlen(ent[i].e); if (!strncmp(p, ent[i].e, l)) { out[k++] = ent[i].c[0]; p += l; hit = 1; break; } }
+            if (hit) continue;
+        }
+        out[k++] = *p++;
     }
+    out[k] = 0;
 }
+/* word-wrap s into pop lines of at most maxw px, up to maxl lines (the last ends in … if cut) */
+static void np_wrap(Pop *pp, const char *s, int maxw, int maxl, int bold, int dim) {
+    struct fcft_font *save = font; if (bold && font_bold) font = font_bold;
+    char para[2048]; snprintf(para, sizeof para, "%s", s);
+    char *rest = para, *pl; int used = 0;
+    while ((pl = strsep(&rest, "\n")) && used < maxl && pp->nlines < 8) {
+        char cur[1024] = ""; const char *p = pl;
+        while (*p == ' ') p++;
+        if (!*p) continue;
+        while (*p && used < maxl) {
+            const char *we = p; while (*we && *we != ' ') we++;
+            char trial[1024]; snprintf(trial, sizeof trial, "%s%s%.*s", cur, *cur ? " " : "", (int)(we - p), p);
+            if (text_w(trial) <= maxw) { snprintf(cur, sizeof cur, "%s", trial); p = we; while (*p == ' ') p++; continue; }
+            if (!*cur) {   /* one word longer than the line: cut it by characters */
+                size_t k = 0; const char *q = p;
+                while (q < we) { int l = 1; while ((((unsigned char)q[l]) & 0xC0) == 0x80) l++; char t2[1024]; snprintf(t2, sizeof t2, "%.*s", (int)(k + l), p); if (text_w(t2) > maxw) break; k += l; q += l; }
+                if (!k) k = 1;
+                snprintf(cur, sizeof cur, "%.*s", (int)k, p); p += k;
+            }
+            if (used == maxl - 1 && *p) break;   /* last allowed line and text left: ellipsis below */
+            pp->lines[pp->nlines++] = (NLine){ strdup(cur), bold, dim }; used++; cur[0] = 0;
+            if (pp->nlines >= 8) break;
+        }
+        if (*cur && used < maxl && pp->nlines < 8) {
+            if (*p) {   /* cut: make room for … */
+                char t[1024]; snprintf(t, sizeof t, "%s…", cur);
+                while (text_w(t) > maxw && strlen(cur) > 0) { size_t L = strlen(cur); do L--; while (L > 0 && (((unsigned char)cur[L]) & 0xC0) == 0x80); cur[L] = 0; snprintf(t, sizeof t, "%s…", cur); }
+                snprintf(cur, sizeof cur, "%s", t);
+            }
+            pp->lines[pp->nlines++] = (NLine){ strdup(cur), bold, dim }; used++;
+        }
+    }
+    font = save;
+}
+static void np_free(Pop *pp) {
+    for (int i = 0; i < pp->nlines; i++) free(pp->lines[i].s);
+    if (pp->icon) pixman_image_unref(pp->icon);
+    free(pp);
+}
+static int np_text_x(Pop *pp) { return NP_PX + (pp->icon ? NP_ICON + 12 : 0); }
+static void np_layout(Pop *pp, const char *sum, const char *body) {
+    for (int i = 0; i < pp->nlines; i++) free(pp->lines[i].s);
+    pp->nlines = 0;
+    bold_load();
+    int maxw = NP_W - np_text_x(pp) - NP_PX - text_w(NP_X) - 10;
+    char b[2048];
+    if (sum && *sum) { strip_markup(sum, b, sizeof b); np_wrap(pp, b, maxw, 2, 1, 0); }
+    if (body && *body) { strip_markup(body, b, sizeof b); np_wrap(pp, b, maxw, 4, 0, 1); }
+    if (!pp->nlines) pp->lines[pp->nlines++] = (NLine){ strdup(pp->app[0] ? pp->app : "Notification"), 1, 0 };
+    int th = pp->nlines * np_lh(), ih = pp->icon ? NP_ICON : 0;
+    pp->h = 2 + 2 * NP_PY + (th > ih ? th : ih);
+}
+static void np_emit_closed(uint32_t id, uint32_t reason) {
+    if (userbus) sd_bus_emit_signal(userbus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed", "uu", id, reason);
+}
+static void np_update(void);
+static void np_remove(int i, uint32_t reason) {   /* reason: 1 expired, 2 dismissed, 3 closed by app */
+    if (i < 0 || i >= npops) return;
+    uint32_t id = pops[i]->id;
+    np_free(pops[i]);
+    memmove(&pops[i], &pops[i + 1], (npops - i - 1) * sizeof *pops); npops--;
+    np_hover = np_xhover = -1;
+    np_emit_closed(id, reason);
+    np_update();
+}
+static void np_close_all(uint32_t reason) { while (npops) np_remove(0, reason); }
+static int np_visible(void) { return npops < NP_MAX ? npops : NP_MAX; }
+static long long np_next_expire(void) {
+    long long m = 0;
+    for (int i = 0; i < np_visible(); i++) if (pops[i]->expire && i != np_hover && (!m || pops[i]->expire < m)) m = pops[i]->expire;
+    return m;
+}
+static void np_expire(long long now) {
+    for (int i = np_visible() - 1; i >= 0; i--) if (pops[i]->expire && i != np_hover && now >= pops[i]->expire) np_remove(i, 1);
+}
+
+/* surface */
+static void np_free_buf(void) { if (np_wb) { wl_buffer_destroy(np_wb); munmap(np_data, np_size); np_wb = NULL; } }
+static void np_release(void *d, struct wl_buffer *wb) { (void)d; (void)wb; np_busy = 0; }
+static const struct wl_buffer_listener np_buf_lis = { np_release };
+static void np_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
+    (void)d; (void)w; (void)h; zwlr_layer_surface_v1_ack_configure(l, serial); np_configured = 1; np_dirty = 1;
+}
+static void np_destroy(void) {
+    if (!np_surf) return;
+    zwlr_layer_surface_v1_destroy(np_ls); wl_surface_destroy(np_surf);
+    np_ls = NULL; np_surf = NULL; np_configured = 0; np_busy = 0; np_dirty = 0; np_w = np_h = 0; np_free_buf();
+    np_in = 0; np_hover = np_xhover = -1; ptr_on_np = 0;
+}
+static void np_closed(void *d, struct zwlr_layer_surface_v1 *l) { (void)d; (void)l; np_destroy(); np_dirty = 1; }
+static const struct zwlr_layer_surface_v1_listener np_lis = { np_configure, np_closed };
+static int np_total_h(void) {
+    int h = 0; for (int i = 0; i < np_visible(); i++) h += pops[i]->h + (i ? NP_GAP : 0);
+    return h;
+}
+static void np_update(void) {   /* (re)create / resize / drop the surface after a change */
+    if (!np_visible() || !comp || !lshell) { np_destroy(); return; }
+    if (!np_surf) {
+        np_surf = wl_compositor_create_surface(comp);
+        np_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, np_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "notifications");
+        zwlr_layer_surface_v1_add_listener(np_ls, &np_lis, NULL);
+        zwlr_layer_surface_v1_set_anchor(np_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_margin(np_ls, 10, 10, 0, 0);   /* below the bar (its exclusive zone), like mako's margin=10 */
+        np_configured = 0; np_busy = 0; np_w = np_h = 0;
+    }
+    int h = np_total_h();
+    if (h != np_h || np_w != NP_W) {
+        zwlr_layer_surface_v1_set_size(np_ls, NP_W, h);
+        np_w = NP_W; np_h = h; np_configured = 0;
+        wl_surface_commit(np_surf);
+        return;
+    }
+    np_dirty = 1;
+}
+static void np_draw(void) {
+    if (!np_surf || !np_configured || np_busy) { np_dirty = 1; return; }
+    np_dirty = 0;
+    int w = np_w, h = np_h; if (!h) return;
+    np_free_buf();
+    int stride = w * 4; np_size = (size_t)stride * h;
+    int fd = memfd_create("litebar-notif", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, np_size) < 0) { if (fd >= 0) close(fd); return; }
+    np_data = mmap(NULL, np_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, np_size);
+    np_wb = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool); close(fd);
+    wl_buffer_add_listener(np_wb, &np_buf_lis, NULL);
+    memset(np_data, 0, np_size);   /* see-through between the cards */
+    pixman_image_t *img = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, np_data, stride);
+    struct wl_region *reg = wl_compositor_create_region(comp);   /* only the cards take the pointer */
+    int y = 0, lh = np_lh(), tb = (lh + font->ascent - font->descent + 1) / 2;
+    bold_load();
+    for (int i = 0; i < np_visible(); i++) {
+        Pop *pp = pops[i]; int ch = pp->h;
+        wl_region_add(reg, 0, y, w, ch);
+        fill(img, 0, y, w, ch, pp->critical ? C_FG : i == np_hover ? C_DIM : 0x4d4d4d);   /* 1 px frame, brighter on hover */
+        fill(img, 1, y + 1, w - 2, ch - 2, 0x000000);
+        if (pp->icon) pixman_image_composite32(PIXMAN_OP_OVER, pp->icon, NULL, img, 0, 0, 0, 0, NP_PX, y + 1 + NP_PY, NP_ICON, NP_ICON);
+        int tx = np_text_x(pp), ty = y + 1 + NP_PY;
+        for (int l = 0; l < pp->nlines; l++) {
+            struct fcft_font *save = font; if (pp->lines[l].bold && font_bold) font = font_bold;
+            text_at(img, tx, ty + l * lh + tb, pp->lines[l].s, pp->lines[l].dim ? 0xb3b3b3 : C_FG);
+            font = save;
+        }
+        /* × top-right: grey, white block with a black × while hovered */
+        int xw = text_w(NP_X), xx = w - NP_PX - xw, xy = ty;
+        if (i == np_xhover) { fill(img, xx - 4, xy, xw + 8, lh, C_FG); text_at(img, xx, xy + tb, NP_X, 0x000000); }
+        else text_at(img, xx, xy + tb, NP_X, i == np_hover ? C_FG : C_DIM);
+        y += ch + NP_GAP;
+    }
+    pixman_image_unref(img);
+    wl_surface_set_input_region(np_surf, reg); wl_region_destroy(reg);
+    wl_surface_attach(np_surf, np_wb, 0, 0);
+    wl_surface_damage_buffer(np_surf, 0, 0, w, h);
+    wl_surface_commit(np_surf);
+    np_busy = 1;
+}
+/* pointer over the pop-ups: which card, and is it on the × */
+static void np_pointer(int in, int x, int y) {
+    np_in = in; np_px = x; np_py = y;
+    int hov = -1, xh = -1, cy = 0, lh = np_lh();
+    if (in) for (int i = 0; i < np_visible(); i++) {
+        int ch = pops[i]->h;
+        if (y >= cy && y < cy + ch) {
+            hov = i;
+            int xw = text_w(NP_X), xx = np_w - NP_PX - xw, ty = cy + 1 + NP_PY;
+            if (x >= xx - 10 && x <= xx + xw + 10 && y >= ty - 6 && y <= ty + lh + 6) xh = i;
+        }
+        cy += ch + NP_GAP;
+    }
+    if (hov != np_hover && np_hover >= 0 && np_hover < npops && pops[np_hover]->expire) {   /* left a card: give it a moment */
+        long long t = now_ms() + 2000; if (pops[np_hover]->expire < t) pops[np_hover]->expire = t;
+    }
+    if (hov != np_hover || xh != np_xhover) { np_hover = hov; np_xhover = xh; np_dirty = 1; }
+}
+static void np_click(uint32_t button) {
+    int i = np_hover; if (i < 0 || i >= npops) return;
+    Pop *pp = pops[i];
+    if (button == 0x110 && np_xhover != i && pp->has_default && userbus)   /* card: open it (default action) */
+        sd_bus_emit_signal(userbus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", "us", pp->id, "default");
+    np_remove(i, 2);   /* × , right click, or after the action: dismiss */
+}
+
+/* D-Bus: org.freedesktop.Notifications */
+static pixman_image_t *np_icon_from_data(sd_bus_message *m) {   /* hint image-data (iiibiiay), already inside the variant */
+    int32_t w, h, rs, bps, ch; int alpha; const void *data; size_t n;
+    if (sd_bus_message_enter_container(m, 'r', "iiibiiay") < 0) return NULL;
+    pixman_image_t *img = NULL;
+    if (sd_bus_message_read(m, "iiibii", &w, &h, &rs, &alpha, &bps, &ch) >= 0 && sd_bus_message_read_array(m, 'y', &data, &n) >= 0
+        && w > 0 && h > 0 && w <= 2048 && h <= 2048 && bps == 8 && (ch == 3 || ch == 4) && (size_t)rs * (h - 1) + (size_t)w * ch <= n) {
+        uint32_t *px = malloc((size_t)w * h * 4);
+        for (int yy = 0; yy < h; yy++) for (int xx = 0; xx < w; xx++) {
+            const uint8_t *s = (const uint8_t *)data + (size_t)yy * rs + (size_t)xx * ch;
+            uint32_t a = ch == 4 ? s[3] : 255;
+            px[(size_t)yy * w + xx] = a << 24 | (s[0] * a / 255) << 16 | (s[1] * a / 255) << 8 | (s[2] * a / 255);
+        }
+        img = scale_icon_sz(px, w, h, NP_ICON); free(px);
+    }
+    sd_bus_message_exit_container(m);
+    return img;
+}
+static pixman_image_t *np_icon_from_name(const char *name) {
+    if (!name || !*name) return NULL;
+    if (!strncmp(name, "file://", 7)) name += 7;
+    char path[1024];
+    icon_big = 1; int ok = find_icon(name, NULL, path, sizeof path); icon_big = 0;
+    return ok ? load_png_sz(path, NP_ICON) : NULL;
+}
+static int m_notify(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e;
+    const char *app = "", *icon = "", *sum = "", *body = ""; uint32_t rid = 0; int32_t timeout = -1;
+    if (sd_bus_message_read(m, "susss", &app, &rid, &icon, &sum, &body) < 0) return sd_bus_reply_method_return(m, "u", 0);
+    char appb[128], sumb[1024], bodyb[2048], iconb[512];
+    snprintf(appb, sizeof appb, "%s", app ? app : ""); snprintf(sumb, sizeof sumb, "%s", sum ? sum : "");
+    snprintf(bodyb, sizeof bodyb, "%s", body ? body : ""); snprintf(iconb, sizeof iconb, "%s", icon ? icon : "");
+    int has_default = 0;
+    if (sd_bus_message_enter_container(m, 'a', "s") >= 0) {
+        const char *k; int idx = 0;
+        while (sd_bus_message_read(m, "s", &k) > 0) { if (idx % 2 == 0 && k && !strcmp(k, "default")) has_default = 1; idx++; }
+        sd_bus_message_exit_container(m);
+    }
+    uint8_t urgency = 1; pixman_image_t *img = NULL; char ipath[512] = "";
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+        while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char *k = NULL; sd_bus_message_read(m, "s", &k);
+            if (k && !strcmp(k, "urgency")) { if (sd_bus_message_enter_container(m, 'v', "y") >= 0) { sd_bus_message_read(m, "y", &urgency); sd_bus_message_exit_container(m); } else sd_bus_message_skip(m, "v"); }
+            /* image-data hints are skipped: no icons on the pop-ups */
+            else if (k && (!strcmp(k, "image-path") || !strcmp(k, "image_path"))) {
+                const char *v = NULL; if (sd_bus_message_enter_container(m, 'v', "s") >= 0) { sd_bus_message_read(m, "s", &v); if (v) snprintf(ipath, sizeof ipath, "%s", v); sd_bus_message_exit_container(m); } else sd_bus_message_skip(m, "v");
+            }
+            else sd_bus_message_skip(m, "v");
+            sd_bus_message_exit_container(m);
+        }
+        sd_bus_message_exit_container(m);
+    }
+    sd_bus_message_read(m, "i", &timeout);
+
+    notif_record(appb, sumb, bodyb);   /* the bell's history */
+    int critical = urgency >= 2;
+    /* no app icons on the pop-ups (2026-11-30, Ethan's choice): text only */
+    if (img) { pixman_image_unref(img); img = NULL; }
+    (void)ipath;
+
+    Pop *pp = NULL; uint32_t id = 0;
+    for (int i = 0; i < npops; i++) if (rid && pops[i]->id == rid) pp = pops[i];
+    if (pp) { id = pp->id; if (pp->icon) pixman_image_unref(pp->icon); pp->icon = img; }
+    else {
+        id = np_next_id++; if (!np_next_id) np_next_id = 1;
+        if (notif_dnd && !critical) { if (img) pixman_image_unref(img); return sd_bus_reply_method_return(m, "u", id); }   /* DND: history only */
+        pp = calloc(1, sizeof *pp); pp->id = id; pp->icon = img;
+        if (npops == 64) { np_free(pops[63]); npops--; }
+        memmove(&pops[1], &pops[0], npops * sizeof *pops); pops[0] = pp; npops++;
+    }
+    snprintf(pp->app, sizeof pp->app, "%s", appb);
+    pp->has_default = has_default; pp->critical = critical;
+    pp->expire = critical || timeout == 0 ? 0 : now_ms() + (timeout > 0 ? timeout : NP_TIMEOUT);
+    np_layout(pp, sumb, bodyb);
+    np_update();
+    return sd_bus_reply_method_return(m, "u", id);
+}
+static int m_close(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e; uint32_t id = 0; sd_bus_message_read(m, "u", &id);
+    for (int i = 0; i < npops; i++) if (pops[i]->id == id) { np_remove(i, 3); break; }
+    return sd_bus_reply_method_return(m, "");
+}
+static int m_caps(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e;
+    sd_bus_message *r = NULL; sd_bus_message_new_method_return(m, &r);
+    sd_bus_message_append_strv(r, (char *[]){ "body", "body-markup", "actions", "icon-static", NULL });
+    int k = sd_bus_send(NULL, r, NULL); sd_bus_message_unref(r); return k;
+}
+static int m_info(sd_bus_message *m, void *ud, sd_bus_error *e) {
+    (void)ud; (void)e; return sd_bus_reply_method_return(m, "ssss", "litebar", "lite", "1.0", "1.2");
+}
+static const sd_bus_vtable notif_vt[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("Notify", "susssasa{sv}i", "u", m_notify, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("CloseNotification", "u", "", m_close, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetCapabilities", "", "as", m_caps, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetServerInformation", "", "ssss", m_info, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("NotificationClosed", "uu", 0),
+    SD_BUS_SIGNAL("ActionInvoked", "us", 0),
+    SD_BUS_VTABLE_END
+};
 
 /* ---------------------------------------------------------------- hover panel */
 static int tip_for(int k) { return k >= A_TRAY; }
@@ -1228,7 +1542,6 @@ static void tip_release(void *d, struct wl_buffer *wb) { (void)d; (void)wb; tip_
 static const struct wl_buffer_listener tip_buf_lis = { tip_release };
 /* panel size: frame on the edges, one cell of padding left/right, a few px top/bottom, min 24 columns */
 #define TIP_VPAD 5
-static struct fcft_font *font_bold;
 static int tip_cw(void) { return text_w("0"); }
 static int tip_lh(void) { return font->height + 5; }
 static void tip_layout(Row *rows, int n, int *ow, int *oh) {
@@ -1238,11 +1551,7 @@ static void tip_layout(Row *rows, int n, int *ow, int *oh) {
 }
 static void tip_render(pixman_image_t *img, Row *rows, int n, int w, int h) {
     int cw = tip_cw(), lh = tip_lh();
-    if (!font_bold) {
-        char nm[128]; snprintf(nm, sizeof nm, "JetBrainsMono Nerd Font:pixelsize=%d:style=Bold", font_px);
-        const char *names[] = { nm };
-        font_bold = fcft_from_name(1, names, NULL);
-    }
+    bold_load();
     fill(img, 0, 0, w, h, C_DIM);                 /* 1 px frame */
     fill(img, 1, 1, w - 2, h - 2, 0x000000);
     int tb = (lh + font->ascent - font->descent + 1) / 2;   /* baseline inside a row */
@@ -1342,21 +1651,30 @@ static void update_hover(void) {
 }
 
 /* ---------------------------------------------------------------- wayland */
+
 static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)p; (void)s; (void)y;
-    ptr_in = 1; ptr_x = wl_fixed_to_int(x);
+    (void)d; (void)p;
     if (cshape) wp_cursor_shape_device_v1_set_shape(cshape, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    if (s && s == np_surf) { ptr_on_np = 1; np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
+    ptr_on_np = 0;
+    ptr_in = 1; ptr_x = wl_fixed_to_int(x);
     update_hover();
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
-    (void)d; (void)p; (void)serial; (void)s; ptr_in = 0; update_hover();
+    (void)d; (void)p; (void)serial;
+    if (ptr_on_np || (s && s == np_surf)) { ptr_on_np = 0; np_pointer(0, 0, 0); return; }
+    ptr_in = 0; update_hover();
 }
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)p; (void)t; (void)y; ptr_x = wl_fixed_to_int(x); update_hover();
+    (void)d; (void)p; (void)t;
+    if (ptr_on_np) { np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
+    ptr_x = wl_fixed_to_int(x); update_hover();
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
     (void)d; (void)p; (void)serial; (void)t;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) { tip_hide(); tip_kind = -1; click(button); }
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+    if (ptr_on_np) { np_click(button); return; }
+    tip_hide(); tip_kind = -1; click(button);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)d; (void)p; (void)t;
@@ -1439,7 +1757,6 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     iw = n; f[n++] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 };
     if (sysbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(sysbus), sd_bus_get_events(sysbus), 0 }; }
     if (userbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(userbus), sd_bus_get_events(userbus), 0 }; }
-    if (monbus) { f[n++] = (struct pollfd){ sd_bus_get_fd(monbus), sd_bus_get_events(monbus), 0 }; }
     if (hyfd >= 0) { ihy = n; f[n++] = (struct pollfd){ hyfd, POLLIN, 0 }; }
     isig = n; f[n++] = (struct pollfd){ sigfd, POLLIN, 0 };
     if (menu_fd >= 0) { imenu = n; f[n++] = (struct pollfd){ menu_fd, POLLIN, 0 }; }
@@ -1454,6 +1771,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (pa_retry_at) to = min_to(to, pa_retry_at > now ? (int)(pa_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
     if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);
+    { long long ne = np_next_expire(); if (ne) to = min_to(to, ne > now ? (int)(ne - now) : 0); }
+    if (np_dirty && np_configured && !np_busy) to = min_to(to, 0);
     if (tip_surf) to = min_to(to, tip_refresh > now ? (int)(tip_refresh - now) : 0);
     if (tip_dirty && tip_configured && !tip_busy) to = min_to(to, 0);
 
@@ -1465,13 +1784,14 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (f[iw].revents & (POLLERR | POLLHUP)) exit(1);
     if (wl_display_dispatch_pending(dpy) < 0) exit(1);
 
-    bus_process(sysbus); bus_process(userbus); notif_process();
+    bus_process(sysbus); bus_process(userbus);
     if (ihy >= 0 && f[ihy].revents) hypr_read();
     if (f[isig].revents & POLLIN) {
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
             else if (si.ssi_signo == SIGUSR2) { settings_load(); notif_load(); dnd_load(); }
+            else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
     }
@@ -1485,6 +1805,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (hy_retry_at && now >= hy_retry_at) { hy_retry_at = 0; hypr_init(); }
     if (tip_due && now >= tip_due) { tip_due = 0; tip_show(); }
     if (tip_surf && now >= tip_refresh) tip_dirty = 1;
+    np_expire(now);
 
     int pr = 0;
     for (unsigned long i = 0; i < nfds; i++) { ufds[i].revents = f[i].revents; if (f[i].revents) pr++; }
@@ -1492,7 +1813,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
 }
 
 int main(void) {
-    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGUSR1); sigaddset(&ss, SIGUSR2); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGUSR1); sigaddset(&ss, SIGUSR2); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT); sigaddset(&ss, SIGRTMIN + 1);
     sigprocmask(SIG_BLOCK, &ss, NULL);
     sigfd = signalfd(-1, &ss, SFD_CLOEXEC | SFD_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
@@ -1525,6 +1846,9 @@ int main(void) {
         char host[64]; snprintf(host, sizeof host, "org.kde.StatusNotifierHost-%d", getpid());
         sd_bus_request_name(userbus, host, 0);
         watcher_emit("StatusNotifierHostRegistered", NULL);
+        sd_bus_add_object_vtable(userbus, NULL, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", notif_vt, NULL);
+        r = sd_bus_request_name(userbus, "org.freedesktop.Notifications", SD_BUS_NAME_REPLACE_EXISTING | SD_BUS_NAME_QUEUE);
+        if (r < 0) fprintf(stderr, "litebar: notifications name: %s\n", strerror(-r));
     } else userbus = NULL;
 
     pml = pa_mainloop_new();
@@ -1547,6 +1871,7 @@ int main(void) {
         if (surf_closed) { surf_closed = 0; surf_destroy(); if (visible) surf_create(); }
         if (need_draw) { update_hover(); draw(); }
         if (tip_dirty && tip_configured && !tip_busy) tip_draw();
+        if (np_dirty && np_configured && !np_busy) np_draw();
         if (pa_mainloop_iterate(pml, 1, NULL) < 0) { fprintf(stderr, "litebar: main loop failed\n"); return 1; }
     }
 }

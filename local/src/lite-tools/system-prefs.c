@@ -219,7 +219,7 @@ static void build(void) {
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
-    SEC("Notifications", live("Do Not Disturb", T_BOOL, "makoctl mode", G_DND, S_DND, "Hide notifications."),
+    SEC("Notifications", live("Do Not Disturb", T_BOOL, "test -e ~/.local/state/lite/dnd && echo do-not-disturb", G_DND, S_DND, "Hide notifications."),
         act("Clear all", A_CLEARNOTIF, "Dismiss every notification."));
     Item lk = pref("Lock after (min)", T_ENUM, P_LOCKMIN, "Lock when idle. 0 = never."); lk.nopt = LOCKS; lk.nnopt = 6;
     Item so = pref("Screen off after (min)", T_ENUM, P_SCREENOFF, "Turn the screen off when idle. 0 = never."); so.nopt = OFFS; so.nnopt = 7;
@@ -313,7 +313,7 @@ static void do_set(Item *it, const Val *v) {
     case S_BRIGHT: snapf(a, sizeof a, "%d%%", (int)v->n); free(RUN(0, 5000, NULL, "brightnessctl", "-q", "set", a)); break;
     case S_POWER: free(RUN(0, 5000, NULL, "powerprofilesctl", "set", (char *)v->s)); break;
     case S_WALL: { char p[2048]; snapf(p, sizeof p, "%s/%s", WALLS, v->s); free(RUN(0, 10000, NULL, "awww", "img", p, "--transition-type", "fade", "--transition-duration", "0.7")); break; }
-    case S_DND: free(RUN(0, 5000, NULL, "makoctl", "mode", v->n ? "-a" : "-r", "do-not-disturb")); free(RUN(0, 2000, NULL, "pkill", "-USR2", "-x", "litebar")); break;   /* bar's bell shows DND */
+    case S_DND: free(sh_out(v->n ? "mkdir -p ~/.local/state/lite; echo 1 > ~/.local/state/lite/dnd" : "rm -f ~/.local/state/lite/dnd", NULL)); free(RUN(0, 2000, NULL, "pkill", "-USR2", "-x", "litebar")); break;   /* litebar does DND (2026-11-30) */
     }
     /* show the new value now; re-read the real one shortly */
     if (it->get) { it->v = *v; it->t = now_ms() - 2500; }
@@ -354,7 +354,7 @@ static void action(Item *it) {
     case A_BT_TUI: suspend_run((char *const[]){ "bt-tui", NULL }); break;
     case A_SOUND_TUI: suspend_run((char *const[]){ "sound-tui", NULL }); break;
     case A_BARTOGGLE: BG("ds", "bar-toggle"); break;
-    case A_CLEARNOTIF: BG("makoctl", "dismiss", "-a"); break;
+    case A_CLEARNOTIF: BG("pkill", "--signal", "RTMIN+1", "-x", "litebar"); break;   /* dismiss all pop-ups */
     }
 }
 

@@ -4,14 +4,14 @@
  * This lists them newest first: app · time, summary, body (wrapped, max 3 lines). Scroll with the wheel or j/k,
  * "Clear All" (click it, or c) empties the history; the × at the end of each header line removes just that one. Opening marks everything as read (…/notifications.seen) and
  * tells litebar (SIGUSR2) so the bell goes back to the outline icon.
- * Bottom row: "[ ] Do Not Disturb" toggle (mako mode do-not-disturb: pop-ups hidden, still recorded here) and
+ * Bottom row: "[ ] Do Not Disturb" toggle (file ~/.local/state/lite/dnd, read by litebar: pop-ups hidden, still recorded here) and
  * "Clear All", always shown, also when the list is empty. Keys: d = DND, c = clear all. */
 #include "lt.h"
 #include <sys/stat.h>
 
 typedef struct { long long t; char *app, *sum, *body; } Notif;
 static Notif *ns; static int nn;
-static char path[512], seen[512];
+static char path[512], seen[512], dndf[512];
 static int top, btn_hover, dnd_hover, dnd, x_hover = -1;   /* first visible list line; mouse over Clear All; entry whose × is hovered */
 static time_t loaded_mtime = -1;
 
@@ -102,7 +102,7 @@ static const char *BTN = " Clear All ";
 static const char *DND_ON = " [x] Do Not Disturb ", *DND_OFF = " [ ] Do Not Disturb ";
 static int dnd_x(void) { return 2; }
 static int dnd_w(void) { return u8len(DND_ON); }
-static void dnd_read(void) { char *o = RUN(0, 2000, NULL, "makoctl", "mode"); dnd = strstr(o, "do-not-disturb") != NULL; free(o); }
+static void dnd_read(void) { dnd = access(dndf, F_OK) == 0; }
 static int x_col(void) { return W - 3; }
 static int btn_x(void) { return W - 2 - u8len(BTN); }
 static void draw(void) {
@@ -143,7 +143,7 @@ static void remove_one(int ent) {   /* rewrite the file without entry ent */
     int keep = top; load(); build(); top = keep; x_hover = -1; tell_bar();
 }
 static void dnd_toggle(void) {
-    free(RUN(0, 2000, NULL, "makoctl", "mode", "-t", "do-not-disturb"));
+    if (dnd) unlink(dndf); else spit(dndf, "1\n");
     dnd_read(); tell_bar();
 }
 static void clear_all(void) {
@@ -156,8 +156,10 @@ int main(void) {
     const char *h = getenv("HOME"); if (!h) h = "/tmp";
     snapf(path, sizeof path, "%s/.local/state/lite/notifications.tsv", h);
     snapf(seen, sizeof seen, "%s/.local/state/lite/notifications.seen", h);
+    snapf(dndf, sizeof dndf, "%s/.local/state/lite/dnd", h);
     tui_begin(2);   /* mouse incl. motion (button hover) */
     load(); build(); mark_read(); dnd_read();
+    free(RUN(0, 2000, NULL, "pkill", "--signal", "RTMIN+1", "-x", "litebar"));   /* opening the panel clears the pop-ups on screen */
     for (;;) {
         draw();
         int k = tui_key(2000);

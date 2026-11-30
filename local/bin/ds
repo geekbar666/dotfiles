@@ -1,7 +1,7 @@
 #!/bin/sh
 # ds: desktop shell dispatcher (2026-11-27).
 # Every keybind / autostart in hyprland.lua goes through this.
-# Desktop = waybar + mako + fuzzel + wob + hyprlock/hypridle (MacShell was removed 2026-11-27).
+# Desktop = litebar (bar + notifications) + fuzzel + wob + hyprlock/hypridle (MacShell was removed 2026-11-27).
 RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 WOB="$RUN/wob.fifo"
 SHOTS="$HOME/Pictures/Screenshots"
@@ -40,7 +40,7 @@ BAR=${BAR:-litebar}
 start_lite() {
     pkill -x waybar; pkill -x litebar; pkill -x mako; pkill -f "^tail -f $WOB"; pkill -x wob
     setsid "$BAR" >/dev/null 2>&1 &
-    setsid mako >/dev/null 2>&1 &
+    # notification pop-ups: litebar is the notification daemon since 2026-11-30 (mako not started any more)
     rm -f "$WOB"; mkfifo "$WOB"
     setsid sh -c "tail -f '$WOB' | wob" >/dev/null 2>&1 &
     systemctl --user start foot-server.socket   # foot server for instant popups/terminals (its graphical-session.target never starts under plain Hyprland)
