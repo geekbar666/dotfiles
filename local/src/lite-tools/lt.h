@@ -286,6 +286,7 @@ static int tui_on, tui_mouse, cur_y = -1, cur_x = -1;
 static struct termios tio_orig;
 static volatile sig_atomic_t got_winch;
 static int reveal_pending;   /* see "popup reveal" below */
+static int need_clear;
 static unsigned char inbuf[256]; static int inlen, inpos;   /* input read ahead */
 
 enum { K_NONE = -1, K_ESC = 27, K_ENTER = 13, K_TAB = 9, K_BS = 127,
@@ -296,9 +297,19 @@ static void tui_size(void) {
     struct winsize ws;
     int h = 24, w = 80;
     if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_row && ws.ws_col) { h = ws.ws_row; w = ws.ws_col; }
-    if (h != H || w != W || !scr) { H = h; W = w; free(scr); scr = xmalloc(sizeof(Cell) * H * W); }
+    if (h != H || w != W || !scr) { H = h; W = w; free(scr); scr = xmalloc(sizeof(Cell) * H * W); need_clear = 1; }   /* repaint everything after a resize (like curses) */
 }
-static void wr(const char *s, size_t n) { while (n) { ssize_t k = write(1, s, n); if (k < 0) { if (errno == EINTR) continue; return; } s += k; n -= k; } }
+static void wr(const char *s, size_t n) {   /* write everything, even if the tty is non-blocking (it can be, under foot) */
+    while (n) {
+        ssize_t k = write(1, s, n);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) { struct pollfd pf = { 1, POLLOUT, 0 }; poll(&pf, 1, 100); continue; }
+            return;
+        }
+        s += k; n -= k;
+    }
+}
 static void wrs(const char *s) { wr(s, strlen(s)); }
 static void tui_end(void) {
     if (!tui_on) return;
@@ -312,6 +323,7 @@ static void on_winch(int s) { (void)s; got_winch = 1; }
 static void tui_begin(int mouse) {
     static int sigs_set;
     tcgetattr(0, &tio_orig);
+    fcntl(1, F_SETFL, fcntl(1, F_GETFL) & ~O_NONBLOCK);   /* frames are bigger than the pty buffer: never drop the tail */
     struct termios t = tio_orig;
     t.c_iflag &= ~(IXON | ICRNL | INLCR | IGNCR | ISTRIP | BRKINT | PARMRK);
     t.c_lflag &= ~(ECHO | ICANON | IEXTEN);   /* keep ISIG: Ctrl+C still quits */
@@ -369,6 +381,7 @@ static void cursor(int y, int x) { cur_y = y; cur_x = x; }
 static void render(int halves) {   /* halves = revealed half-rows (2*H = everything) */
     Str b = {0}; int nvis = halves / 2;
     sputs(&b, "\033[?2026h");
+    if (need_clear) { sputs(&b, "\033[0m\033[H\033[2J"); need_clear = 0; }
     for (int y = 0; y < H; y++) {
         sprintf_(&b, "\033[%d;1H", y + 1);
         if (y == nvis && halves % 2) {   /* the leading edge: top half black (▀), bottom half still see-through */
@@ -410,7 +423,7 @@ static void flush(void) {
         wrs("\033]11;[100]#000000\033\\");   /* back to an opaque background */
         reveal_pending = 0;
     }
-    render(H);
+    render(2 * H);   /* argument is in half-rows */
 }
 /* frame on the window edge (grey), title at top-left (bold), hint at bottom-right (grey) */
 static void frame(const char *title, const char *hint) {

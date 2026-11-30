@@ -111,7 +111,7 @@ static int cmd_popup(int argc, char **argv) {
     const char *base = strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1];
     int reveal = 0; for (int i = 0; lt[i]; i++) reveal |= !strcmp(base, lt[i]);
     char rv[64]; snapf(rv, sizeof rv, "LT_REVEAL=%s", size);
-    if (reveal) { av[n++] = "-o"; av[n++] = "colors.alpha=0"; av[n++] = "-o"; av[n++] = "cursor.unfocused-style=none"; av[n++] = "env"; av[n++] = rv; }
+    (void)reveal; (void)rv;   /* reveal turned off 2026-11-29 (cut popups off); slide animation is back */
     for (int i = 1; i < argc && n < 250; i++) av[n++] = argv[i];
     av[n] = NULL;
     execvp(av[0], av);
