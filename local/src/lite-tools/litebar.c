@@ -1116,10 +1116,10 @@ static void tip_draw(void) {
     Row rows[TIP_ROWS];
     int n = tip_rows(rows);
     if (!n) { tip_hide(); return; }
-    /* character grid like foot: │ + space + text + space + │ */
-    int cw = text_w("0"), lh = font->height + 4, cols = u8cols(tip_title) + 6;
-    for (int i = 0; i < n; i++) { int c = u8cols(rows[i].lab) + 4; if (c > cols) cols = c; }
-    int w = cols * cw, h = (n + 2) * lh;
+    /* frame on the panel's own edges (no space outside it, 2026-11-30); one cell of padding inside, left and right */
+    int cw = text_w("0"), lh = font->height + 4, cols = u8cols(tip_title) + 4;
+    for (int i = 0; i < n; i++) { int c = u8cols(rows[i].lab) + 2; if (c > cols) cols = c; }
+    int w = cols * cw + 2, h = (n + 1) * lh + 1;
     int left = (tip_x0 + tip_x1) / 2 - w / 2;
     if (left + w > bar_w) left = bar_w - w;
     if (left < 0) left = 0;
@@ -1142,17 +1142,17 @@ static void tip_draw(void) {
     pixman_image_t *img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, tip_data, stride);
     fill(img, 0, 0, w, h, 0x000000);
     /* box frame through the middle of the edge cells, like ┌─┐ │ └─┘ in foot */
-    int fx0 = cw / 2, fx1 = w - cw / 2 - 1, fy0 = lh / 2, fy1 = h - lh / 2 - 1;
+    int fx0 = 0, fx1 = w - 1, fy0 = lh / 2, fy1 = h - 1;
     fill(img, fx0, fy0, fx1 - fx0 + 1, 1, C_DIM); fill(img, fx0, fy1, fx1 - fx0 + 1, 1, C_DIM);
     fill(img, fx0, fy0, 1, fy1 - fy0 + 1, C_DIM); fill(img, fx1, fy0, 1, fy1 - fy0 + 1, C_DIM);
     int tb = (lh + font->ascent - font->descent + 1) / 2;   /* baseline inside a row */
     if (*tip_title) {   /* " Title " over the top border, from column 1 */
         char t[80]; snprintf(t, sizeof t, " %s ", tip_title);
-        fill(img, cw, 0, text_w(t), lh, 0x000000);
-        text_at(img, cw, tb, t, C_FG);
+        fill(img, 1 + cw, 0, text_w(t), lh, 0x000000);
+        text_at(img, 1 + cw, tb, t, C_FG);
     }
     for (int i = 0; i < n; i++) {
-        int y = (i + 1) * lh, base = y + tb, x = 2 * cw;
+        int y = (i + 1) * lh, base = y + tb, x = 1 + cw;
         if (rows[i].hl0 >= 0) fill(img, x + rows[i].hl0 * cw, y, rows[i].hln * cw, lh, C_FG);
         text_at(img, x, base, rows[i].lab, rows[i].dim ? C_DIM : C_FG);
         if (rows[i].hl0 >= 0) {   /* the highlighted chars in black on the white block */
