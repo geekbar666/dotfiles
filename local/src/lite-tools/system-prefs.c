@@ -1,0 +1,575 @@
+/* system-prefs: System Preferences for the lite desktop, yazi-style, black & white (C rewrite 2026-11-29).
+ * Three columns like yazi (sections | settings | values). Settings apply right away.
+ * Live values (volume, Wi-Fi, ...) load in the background, so the window never waits on nmcli / wpctl.
+ * Saved prefs: ~/.config/lite/prefs.json (re-applied at login by `system-prefs --apply`).
+ * Usage: system-prefs [section]      system-prefs --apply */
+#include "lt.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+
+static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1100], WALLS[1100], EE_OUT[1100], EE_IN[1100];
+
+/* ------------------------------------------------------------------ prefs */
+enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, NP };
+static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont" };
+enum { PT_INT, PT_FLOAT, PT_BOOL };
+static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15 };
+static Str extra;   /* keys we don't know, kept as raw JSON text */
+
+static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
+    (void)ctx;
+    if (d != 1) return;
+    for (int i = 0; i < NP; i++) if (!strcmp(path[0], pkey[i])) {
+        if (!strcmp(v, "true")) P[i] = 1; else if (!strcmp(v, "false")) P[i] = 0; else P[i] = atof(v);
+        return;
+    }
+    sprintf_(&extra, ",\n  \"%s\": ", path[0]);
+    if (s) { sputs(&extra, "\""); for (const char *c = v; *c; c++) { if (*c == '"' || *c == '\\') sputs(&extra, "\\"); sadd(&extra, c, 1); } sputs(&extra, "\""); }
+    else sputs(&extra, v);
+}
+static void load_prefs(void) { char *t = slurp(PREFS); if (t) { json_walk(t, prefs_cb, NULL); free(t); } }
+static void save_prefs(void) {
+    char dir[1100]; snapf(dir, sizeof dir, "%s/.config/lite", HOME_); mkdir(dir, 0755);
+    Str o = {0}; sputs(&o, "{");
+    for (int i = 0; i < NP; i++) {
+        sprintf_(&o, "%s\n  \"%s\": ", i ? "," : "", pkey[i]);
+        if (ptype[i] == PT_BOOL) sputs(&o, P[i] ? "true" : "false");
+        else if (ptype[i] == PT_INT) sprintf_(&o, "%d", (int)P[i]);
+        else { char f[32]; snapf(f, sizeof f, "%.10g", P[i]); if (!strpbrk(f, ".e")) strcat(f, ".0"); sputs(&o, f); }
+    }
+    if (extra.s) sputs(&o, extra.s);
+    sputs(&o, "\n}");
+    spit(PREFS, o.s); free(o.s);
+}
+
+/* ------------------------------------------------------------------ apply */
+static const char *lb(double v) { return v ? "true" : "false"; }
+static void apply_input(void) {
+    hyprf("eval hl.config({ input = { repeat_rate = %d, repeat_delay = %d, sensitivity = %.2f, natural_scroll = %s, "
+          "touchpad = { natural_scroll = %s, tap_to_click = %s, disable_while_typing = %s, scroll_factor = %.2f } } })",
+          (int)P[P_REPRATE], (int)P[P_REPDELAY], P[P_MSENS], lb(P[P_MNAT]), lb(P[P_TPNAT]), lb(P[P_TPTAP]), lb(P[P_TPDWT]), P[P_TPSCROLL]);
+}
+static void apply_night(void) {
+    free(RUN(0, 5000, NULL, "pkill", "-x", "hyprsunset"));
+    if (P[P_NIGHTON]) { char t[16]; snapf(t, sizeof t, "%d", (int)P[P_NIGHTTEMP]); BG("hyprsunset", "-t", t); }
+}
+/* replace the value of the first `"key": "..."` found in [from, to) */
+static void repl_str(Str *t, size_t from, size_t to, const char *key, const char *val) {
+    char pat[128]; snapf(pat, sizeof pat, "\"%s\": \"", key);
+    char *s = t->s + from, *e = t->s + to, *p = s;
+    while ((p = strstr(p, pat)) && p < e) {
+        char *v = p + strlen(pat), *q = v;
+        while (*q && *q != '"') { if (*q == '\\' && q[1]) q++; q++; }
+        if (q >= e) return;
+        Str o = {0}; sadd(&o, t->s, v - t->s); sputs(&o, val); sputs(&o, q);
+        free(t->s); *t = o; return;
+    }
+}
+static void apply_bar(void) {
+    char *txt = slurp(WAYBAR); if (!txt) return;
+    Str t = { txt, strlen(txt), strlen(txt) + 1 };
+    char tm[64], fmt[128];
+    snapf(tm, sizeof tm, "%s%s%s", P[P_CLOCK24] ? "%H:%M" : "%I:%M", P[P_SHOWSEC] ? ":%S" : "", P[P_CLOCK24] ? "" : " %p");
+    snapf(fmt, sizeof fmt, "{:%s%s}", P[P_SHOWDATE] ? "%a %d %b  " : "", tm);
+    char *c = strstr(t.s, "\"clock\": {");
+    if (c) {
+        size_t cs = c - t.s; char *ce = strstr(c, "\n    }"); size_t cend = ce ? (size_t)(ce - t.s) : t.n;
+        repl_str(&t, cs, cend, "format", fmt);
+        c = t.s + cs;
+        const char *iv = "\n        \"interval\": 1,";
+        char *has = strstr(c, iv); int near = has && has - c < 40;
+        if (P[P_SHOWSEC] && !near) {
+            Str o = {0}; sadd(&o, t.s, cs + 10); sputs(&o, iv); sputs(&o, t.s + cs + 10); free(t.s); t = o;
+        } else if (!P[P_SHOWSEC] && near && has == c + 10) {
+            Str o = {0}; sadd(&o, t.s, cs + 10); sputs(&o, has + strlen(iv)); free(t.s); t = o;
+        }
+    }
+    const char *pct = P[P_BATPCT] ? " {capacity}%" : "", *bolt = " \xef\x83\xa7";   /* U+F0E7 */
+    char *b = strstr(t.s, "\"battery\": {");
+    if (b) {
+        size_t bs = b - t.s; char v[128];
+        char *be = strstr(b, "\n    }"); size_t bend = be ? (size_t)(be - t.s) : t.n;
+#define BREPL(key, val) do { char *bb = strstr(t.s + bs, "\n    }"); bend = bb ? (size_t)(bb - t.s) : t.n; repl_str(&t, bs, bend, key, val); } while (0)
+        snapf(v, sizeof v, "{icon}%s", pct); BREPL("format", v); BREPL("format-full", v);
+        snapf(v, sizeof v, "{icon}%s%s", bolt, pct); BREPL("format-charging", v); BREPL("format-plugged", v);
+        (void)bend;
+    }
+    spit(WAYBAR, t.s); free(t.s);
+    free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "waybar"));
+}
+static void apply_bar_font(void) {
+    char *css = slurp(WAYBAR_CSS); if (!css) return;
+    for (char *p = css; (p = strchr(p, '*')); p++) {   /* first `* { ... font-size: Npx` */
+        char *q = p + 1; while (isspace((unsigned char)*q)) q++;
+        if (*q != '{') continue;
+        char *end = strchr(q, '}'), *f = strstr(q, "font-size:");
+        if (!f || (end && f > end)) continue;
+        char *n = f + 10; while (isspace((unsigned char)*n)) n++;
+        char *ne = n; while (isdigit((unsigned char)*ne) || *ne == '.') ne++;
+        if (!starts(ne, "px")) continue;
+        Str o = {0}; sadd(&o, css, n - css); sprintf_(&o, "%d", (int)P[P_BARFONT]); sputs(&o, ne);
+        spit(WAYBAR_CSS, o.s); free(o.s);
+        break;
+    }
+    free(css);
+    free(RUN(0, 5000, NULL, "pkill", "-x", "waybar")); BG("waybar");   /* full restart: quick reload doesn't re-apply fonts */
+}
+static void apply_idle(void) {
+    char d[16]; time_t now = time(NULL); strftime(d, sizeof d, "%Y-%m-%d", localtime(&now));
+    Str o = {0};
+    sprintf_(&o, "# Lite desktop idle, written by system-prefs (%s)\ngeneral {\n    lock_cmd = pidof hyprlock || hyprlock\n"
+                 "    before_sleep_cmd = loginctl lock-session\n    after_sleep_cmd = hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })'\n}\n", d);
+    if (P[P_LOCKMIN]) sprintf_(&o, "listener {\n    timeout = %d\n    on-timeout = loginctl lock-session\n}\n", (int)P[P_LOCKMIN] * 60);
+    if (P[P_SCREENOFF]) sprintf_(&o, "listener {\n    timeout = %d\n    on-timeout = hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })'\n"
+                                     "    on-resume = hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })'\n}\n", (int)P[P_SCREENOFF] * 60);
+    spit(HYPRIDLE, o.s); free(o.s);
+    free(RUN(0, 5000, NULL, "pkill", "-x", "hypridle")); BG("hypridle");
+}
+static void apply_pref(int k) {
+    switch (k) {
+    case P_NIGHTON: case P_NIGHTTEMP: apply_night(); break;
+    case P_CLOCK24: case P_SHOWDATE: case P_SHOWSEC: case P_BATPCT: apply_bar(); break;
+    case P_BARFONT: apply_bar_font(); break;
+    case P_LOCKMIN: case P_SCREENOFF: apply_idle(); break;
+    default: apply_input();
+    }
+}
+
+/* ------------------------------------------------------------------ items */
+enum { T_BOOL, T_ENUM, T_INT, T_FLOAT, T_ACTION, T_INFO };
+typedef struct { int ok; double n; char s[256]; } Val;
+typedef struct Item {
+    const char *label, *desc; int type;
+    double lo, hi, st;           /* int / float range */
+    char **opts; int nopts;      /* enum (strings) */
+    const double *nopt; int nnopt; /* enum (numbers) */
+    int pref;                    /* -1 or P_* (value lives in prefs) */
+    const char *get;             /* shell command for live values (parsed by parse()) */
+    int gid;                     /* parser id */
+    int sid;                     /* setter / action id */
+    /* live value cache */
+    Val v; long long t; Job job;
+} Item;
+typedef struct { const char *name; Item *it; int n; } Section;
+static Section S[16]; static int NS;
+
+enum { G_NONE, G_WIFION, G_WIFINAME, G_BTON, G_VOL, G_MUTE, G_BRIGHT, G_POWER, G_WALL, G_EE, G_DND };
+enum { A_NONE, A_LOCK, A_SLEEP, A_LOGOUT, A_RESTART, A_SHUTDOWN, A_WIFI_TUI, A_NMTUI, A_BT_TUI, A_SOUND_TUI, A_BARTOGGLE, A_CLEARNOTIF,
+       S_WIFI, S_BT, S_OUTVOL, S_OUTMUTE, S_INVOL, S_INMUTE, S_EE, S_BRIGHT, S_POWER, S_WALL, S_DND };
+
+static char **list_dir(const char *dir, const char *const exts[], int strip, int *n) {
+    DIR *d = opendir(dir); *n = 0; if (!d) return NULL;
+    char **o = xmalloc(sizeof(char *) * 512); struct dirent *e;
+    while ((e = readdir(d)) && *n < 512) {
+        const char *dot = strrchr(e->d_name, '.'); if (!dot || e->d_name[0] == '.') continue;
+        int ok = 0; for (int i = 0; exts[i]; i++) ok |= !strcasecmp(dot + 1, exts[i]);
+        if (!ok) continue;
+        o[*n] = xstrdup(e->d_name); if (strip) *strrchr(o[*n], '.') = 0; (*n)++;
+    }
+    closedir(d);
+    for (int i = 1; i < *n; i++) for (int j = i; j > 0 && strcmp(o[j - 1], o[j]) > 0; j--) { char *t = o[j]; o[j] = o[j - 1]; o[j - 1] = t; }
+    return o;
+}
+static Item mk(const char *label, int type, const char *desc) { Item i; memset(&i, 0, sizeof i); i.label = label; i.type = type; i.desc = desc; i.pref = -1; return i; }
+static Item act(const char *label, int sid, const char *desc) { Item i = mk(label, T_ACTION, desc); i.sid = sid; return i; }
+static Item live(const char *label, int type, const char *get, int gid, int sid, const char *desc) { Item i = mk(label, type, desc); i.get = get; i.gid = gid; i.sid = sid; return i; }
+static Item pref(const char *label, int type, int p, const char *desc) { Item i = mk(label, type, desc); i.pref = p; return i; }
+static Item range(Item i, double lo, double hi, double st) { i.lo = lo; i.hi = hi; i.st = st; return i; }
+static Section sec(const char *name, int n, Item *src) { Section s = { name, xmalloc(sizeof(Item) * (n ? n : 1)), n }; memcpy(s.it, src, sizeof(Item) * n); return s; }
+#define SEC(name, ...) do { Item _t[] = { __VA_ARGS__ }; S[NS++] = sec(name, sizeof _t / sizeof *_t, _t); } while (0)
+static const double LOCKS[] = { 0, 5, 10, 15, 30, 60 }, OFFS[] = { 0, 5, 10, 11, 15, 30, 60 };
+static char *PMODES[] = { "power-saver", "balanced", "performance" };
+
+static void build(void) {
+    SEC("Power", act("Lock", A_LOCK, "Lock the screen."), act("Sleep", A_SLEEP, "Suspend the laptop."),
+        act("Log Out", A_LOGOUT, "End the session (back to the lock screen)."), act("Restart", A_RESTART, "Restart the laptop."),
+        act("Shut Down", A_SHUTDOWN, "Turn the laptop off."));
+    SEC("Wi-Fi", live("Wi-Fi", T_BOOL, "nmcli -t radio wifi", G_WIFION, S_WIFI, "Turn the Wi-Fi radio on or off."),
+        live("Network", T_INFO, "nmcli -t -f ACTIVE,SSID dev wifi | grep '^yes:' | head -1 | cut -d: -f2-", G_WIFINAME, 0, "The network you are connected to."),
+        act("Networks…", A_WIFI_TUI, "Pick a network (opens here)."), act("Advanced (nmtui)…", A_NMTUI, "Edit connections, work/school logins, VPN."));
+    SEC("Bluetooth", live("Bluetooth", T_BOOL, "bluetoothctl show", G_BTON, S_BT, "Turn Bluetooth on or off."),
+        act("Devices…", A_BT_TUI, "Pair and connect devices (opens here)."));
+    int no = 0, ni = 0; static const char *const js[] = { "json", NULL };
+    char **eo = list_dir(EE_OUT, js, 1, &no), **ei = list_dir(EE_IN, js, 1, &ni);
+    Item spk = live("Speaker effects", T_ENUM, "easyeffects -s output", G_EE, S_EE, "EasyEffects preset for the speakers."); spk.opts = eo; spk.nopts = no;
+    Item mic = live("Mic effects", T_ENUM, "easyeffects -s input", G_EE, S_EE, "EasyEffects preset for the microphone."); mic.opts = ei; mic.nopts = ni;
+    SEC("Sound", range(live("Output volume", T_INT, "wpctl get-volume @DEFAULT_AUDIO_SINK@", G_VOL, S_OUTVOL, "Speaker / headphone volume. Up to 150%."), 0, 150, 5),
+        live("Mute output", T_BOOL, "wpctl get-volume @DEFAULT_AUDIO_SINK@", G_MUTE, S_OUTMUTE, "Silence the speakers."),
+        range(live("Input volume", T_INT, "wpctl get-volume @DEFAULT_AUDIO_SOURCE@", G_VOL, S_INVOL, "Microphone level."), 0, 100, 5),
+        live("Mute microphone", T_BOOL, "wpctl get-volume @DEFAULT_AUDIO_SOURCE@", G_MUTE, S_INMUTE, "Turn the mic off."),
+        spk, mic, act("Mixer…", A_SOUND_TUI, "Per-app volumes and devices (opens here)."));
+    SEC("Display", range(live("Brightness", T_INT, "brightnessctl -m", G_BRIGHT, S_BRIGHT, "Screen brightness."), 5, 100, 5),
+        pref("Night light", T_BOOL, P_NIGHTON, "Warmer colours (hyprsunset)."),
+        range(pref("Night light warmth (K)", T_INT, P_NIGHTTEMP, "Lower = warmer."), 2500, 6500, 250));
+    Item pm = live("Power mode", T_ENUM, "powerprofilesctl get", G_POWER, S_POWER, "power-saver gives the longest battery life."); pm.opts = PMODES; pm.nopts = 3;
+    SEC("Battery", pm, pref("Show percentage", T_BOOL, P_BATPCT, "Battery % in the bar."));
+    static const char *const im[] = { "png", "jpg", "jpeg", "webp", "gif", NULL }; int nw = 0;
+    Item wp = live("Wallpaper", T_ENUM, "awww query", G_WALL, S_WALL, "Pictures in ~/Pictures/Wallpapers."); wp.opts = list_dir(WALLS, im, 0, &nw); wp.nopts = nw;
+    SEC("Wallpaper", wp);
+    SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
+        pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
+        range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
+        act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
+    SEC("Notifications", live("Do Not Disturb", T_BOOL, "makoctl mode", G_DND, S_DND, "Hide notifications."),
+        act("Clear all", A_CLEARNOTIF, "Dismiss every notification."));
+    Item lk = pref("Lock after (min)", T_ENUM, P_LOCKMIN, "Lock when idle. 0 = never."); lk.nopt = LOCKS; lk.nnopt = 6;
+    Item so = pref("Screen off after (min)", T_ENUM, P_SCREENOFF, "Turn the screen off when idle. 0 = never."); so.nopt = OFFS; so.nnopt = 7;
+    SEC("Lock & Idle", lk, so, act("Lock now", A_LOCK, "Lock the screen."));
+    SEC("Keyboard & Mouse", range(pref("Key repeat rate", T_INT, P_REPRATE, "Repeats per second when a key is held."), 10, 80, 1),
+        range(pref("Key repeat delay (ms)", T_INT, P_REPDELAY, "Wait before a held key repeats."), 150, 800, 25),
+        range(pref("Pointer speed", T_FLOAT, P_MSENS, "0 = default."), -1, 1, 0.1),
+        pref("Mouse natural scroll", T_BOOL, P_MNAT, "Content follows the wheel."), pref("Touchpad natural scroll", T_BOOL, P_TPNAT, "Content follows your fingers."),
+        pref("Tap to click", T_BOOL, P_TPTAP, "Tap the touchpad to click."), pref("Disable while typing", T_BOOL, P_TPDWT, "Ignore the touchpad while typing."),
+        range(pref("Touchpad scroll speed", T_FLOAT, P_TPSCROLL, "Scroll speed multiplier."), 0.2, 3.0, 0.1));
+    S[NS++] = (Section){ "About", NULL, 0 };
+}
+
+/* ------------------------------------------------------------------ values */
+static void parse(Item *it, char *o) {
+    Val v = { .ok = 1 }; char *t = trim(o);
+    switch (it->gid) {
+    case G_WIFION: v.n = !strcmp(t, "enabled"); break;
+    case G_WIFINAME: snapf(v.s, sizeof v.s, "%s", *t ? t : "not connected"); break;
+    case G_BTON: v.n = strstr(t, "Powered: yes") != NULL; break;
+    case G_VOL: { char *q = strpbrk(t, "0123456789"); v.n = q ? (int)(atof(q) * 100 + 0.5) : 0; break; }
+    case G_MUTE: v.n = strstr(t, "MUTED") != NULL; break;
+    case G_BRIGHT: { char *p = t; for (int i = 0; i < 3 && p; i++) { p = strchr(p, ','); if (p) p++; } v.n = p ? atoi(p) : 0; break; }
+    case G_POWER: snapf(v.s, sizeof v.s, "%s", t); break;
+    case G_WALL: { char *m = strstr(t, "image: "); v.s[0] = 0;
+        if (m) { m += 7; char *e = strchr(m, '\n'); if (e) *e = 0; char *b = strrchr(m, '/'); snapf(v.s, sizeof v.s, "%s", b ? b + 1 : m); } break; }
+    case G_EE: snapf(v.s, sizeof v.s, "%s", t); break;
+    case G_DND: v.n = strstr(t, "do-not-disturb") != NULL; break;
+    }
+    it->v = v;
+}
+static int value_of(Item *it, Val *out) {   /* 1 = known; starts a background refresh when stale */
+    if (it->pref >= 0) { out->ok = 1; out->n = P[it->pref]; out->s[0] = 0; return 1; }
+    if (!it->get) return 0;
+    if (it->job.done) { it->job.done = 0; parse(it, it->job.out.s); it->t = now_ms(); }
+    if (!it->job.active && (!it->v.ok || now_ms() - it->t > 3000)) JOB(&it->job, "sh", "-c", (char *)it->get);
+    *out = it->v; return it->v.ok;
+}
+static int is_num(Item *it) { return it->type != T_ENUM || it->nnopt; }
+static void fmt(Item *it, const Val *v, char *o, size_t n) {
+    o[0] = 0; if (!v->ok) return;
+    switch (it->type) {
+    case T_BOOL: snapf(o, n, "%s", v->n ? "on" : "off"); return;
+    case T_FLOAT: { snapf(o, n, "%.2f", v->n); char *e = o + strlen(o); while (e[-1] == '0') *--e = 0; if (e[-1] == '.') e[-1] = 0; if (!strcmp(o, "-0")) strcpy(o, "0"); return; }
+    case T_INT: snapf(o, n, ends(it->label, "volume") || !strcmp(it->label, "Brightness") ? "%d%%" : "%d", (int)v->n); return;
+    case T_ENUM: if (it->nnopt) { if (v->n == 0 && strstr(it->label, "min")) snapf(o, n, "never"); else snapf(o, n, "%d", (int)v->n); } else snapf(o, n, "%s", v->s); return;
+    case T_INFO: snapf(o, n, "%s", v->s); return;
+    }
+}
+static int nvalues(Item *it) {
+    switch (it->type) {
+    case T_BOOL: return 2;
+    case T_ENUM: return it->nnopt ? it->nnopt : it->nopts;
+    case T_INT: case T_FLOAT: return (int)((it->hi - it->lo) / it->st + 1e-6) + 1;
+    }
+    return 0;
+}
+static Val value_at(Item *it, int i) {
+    Val v = { .ok = 1 };
+    switch (it->type) {
+    case T_BOOL: v.n = i == 0; break;
+    case T_ENUM: if (it->nnopt) v.n = it->nopt[i]; else snapf(v.s, sizeof v.s, "%s", it->opts[i]); break;
+    case T_INT: v.n = (int)(it->lo + i * it->st + 0.5); break;
+    case T_FLOAT: v.n = ((long)((it->lo + i * it->st) * 1000 + (it->lo + i * it->st >= 0 ? 0.5 : -0.5))) / 1000.0; break;
+    }
+    return v;
+}
+static int same(Item *it, const Val *a, const Val *b) {
+    if (!a->ok || !b->ok) return 0;
+    if (is_num(it)) return a->n - b->n < 1e-6 && b->n - a->n < 1e-6;
+    return !strcmp(a->s, b->s);
+}
+static int value_index(Item *it) {
+    Val v; value_of(it, &v); int n = nvalues(it);
+    for (int i = 0; i < n; i++) { Val o = value_at(it, i); if (same(it, &o, &v)) return i; }
+    return 0;
+}
+
+static char msg[256];
+static void do_set(Item *it, const Val *v) {
+    char a[64];
+    if (it->pref >= 0) { P[it->pref] = v->n; save_prefs(); apply_pref(it->pref); }
+    else switch (it->sid) {
+    case S_WIFI: free(RUN(0, 10000, NULL, "nmcli", "radio", "wifi", v->n ? "on" : "off")); break;
+    case S_BT: free(RUN(0, 10000, NULL, "bluetoothctl", "power", v->n ? "on" : "off")); break;
+    case S_OUTVOL: snapf(a, sizeof a, "%d%%", (int)v->n); free(RUN(0, 5000, NULL, "wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", a)); break;
+    case S_INVOL: snapf(a, sizeof a, "%d%%", (int)v->n); free(RUN(0, 5000, NULL, "wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SOURCE@", a)); break;
+    case S_OUTMUTE: free(RUN(0, 5000, NULL, "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", v->n ? "1" : "0")); break;
+    case S_INMUTE: free(RUN(0, 5000, NULL, "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", v->n ? "1" : "0")); break;
+    case S_EE: free(RUN(0, 10000, NULL, "easyeffects", "-l", (char *)v->s)); break;
+    case S_BRIGHT: snapf(a, sizeof a, "%d%%", (int)v->n); free(RUN(0, 5000, NULL, "brightnessctl", "-q", "set", a)); break;
+    case S_POWER: free(RUN(0, 5000, NULL, "powerprofilesctl", "set", (char *)v->s)); break;
+    case S_WALL: { char p[2048]; snapf(p, sizeof p, "%s/%s", WALLS, v->s); free(RUN(0, 10000, NULL, "awww", "img", p, "--transition-type", "fade", "--transition-duration", "0.7")); break; }
+    case S_DND: free(RUN(0, 5000, NULL, "makoctl", "mode", v->n ? "-a" : "-r", "do-not-disturb")); break;
+    }
+    /* show the new value now; re-read the real one shortly */
+    if (it->get) { it->v = *v; it->t = now_ms() - 2500; }
+    char f[256]; fmt(it, v, f, sizeof f); snapf(msg, sizeof msg, "%s → %s", it->label, f);
+    /* the same live value can appear twice (volume + mute share a getter): refresh siblings too */
+    for (int s = 0; s < NS; s++) for (int i = 0; i < S[s].n; i++) if (S[s].it[i].get && it->get && &S[s].it[i] != it && !strcmp(S[s].it[i].get, it->get)) S[s].it[i].t = 0;
+}
+
+/* ------------------------------------------------------------------ UI state */
+static int level, curs[3], offs[3], help;
+static Item *items(void) { return S[curs[0]].it; }
+static int nitems(void) { return S[curs[0]].n; }
+static Item *item(void) { return nitems() && curs[1] < nitems() ? &items()[curs[1]] : NULL; }
+
+static void suspend_run(char *const argv[]) {
+    tui_end();
+    pid_t p = fork();
+    if (p == 0) { execvp(argv[0], argv); _exit(127); }
+    if (p > 0) while (waitpid(p, NULL, 0) < 0 && errno == EINTR);
+    tui_begin(0);
+    for (int s = 0; s < NS; s++) for (int i = 0; i < S[s].n; i++) S[s].it[i].t = 0;
+}
+static void draw(void);
+static int ask(const char *q) {
+    snapf(msg, sizeof msg, "%s", q); draw();
+    int k; do k = tui_key(-1); while (k == K_JOB || k == K_RESIZE || k == K_NONE);
+    msg[0] = 0; return k == 'y' || k == 'Y';
+}
+static void action(Item *it) {
+    switch (it->sid) {
+    case A_LOCK: BG("ds", "lock"); break;
+    case A_SLEEP: BG("systemctl", "suspend"); break;
+    case A_LOGOUT: if (ask("Log out? (y/n)")) BG("hyprctl", "dispatch", "hl.dsp.exit()"); break;
+    case A_RESTART: if (ask("Restart? (y/n)")) BG("systemctl", "reboot"); break;
+    case A_SHUTDOWN: if (ask("Shut down? (y/n)")) BG("systemctl", "poweroff"); break;
+    case A_WIFI_TUI: suspend_run((char *const[]){ "wifi-tui", NULL }); break;
+    case A_NMTUI: suspend_run((char *const[]){ "nmtui", NULL }); break;
+    case A_BT_TUI: suspend_run((char *const[]){ "bt-tui", NULL }); break;
+    case A_SOUND_TUI: suspend_run((char *const[]){ "sound-tui", NULL }); break;
+    case A_BARTOGGLE: BG("pkill", "-USR1", "-x", "waybar"); break;
+    case A_CLEARNOTIF: BG("makoctl", "dismiss", "-a"); break;
+    }
+}
+
+/* ------------------------------------------------------------------ drawing */
+typedef struct { char txt[300], right[300]; int a; } Row;
+static void col(int x0, int wd, Row *rows, int n, int sel, int lvl, int active, int top, int hgt) {
+    if (sel >= 0) {
+        if (sel < offs[lvl]) offs[lvl] = sel;
+        if (sel >= offs[lvl] + hgt) offs[lvl] = sel - hgt + 1;
+    }
+    int o = sel >= 0 ? offs[lvl] : 0;
+    for (int i = 0; i < hgt && i + o < n; i++) {
+        Row *r = &rows[i + o]; char line[1200], tmp[1200];
+        snapf(tmp, sizeof tmp, " %s", r->txt);
+        if (r->right[0]) {
+            int gap = wd - u8len(tmp) - u8len(r->right) - 1; if (gap < 1) gap = 1;
+            Str s = {0}; sputs(&s, tmp); rep(&s, " ", gap); sputs(&s, r->right); sputs(&s, " "); snapf(tmp, sizeof tmp, "%s", s.s); free(s.s);
+        }
+        fit(line, sizeof line, tmp, wd);
+        putn(top + i, x0, line, i + o == sel ? (A_REV | (active ? A_BOLD : 0)) : r->a, wd);
+    }
+}
+static Row rows[600];
+static int sec_rows(void) { for (int i = 0; i < NS; i++) { snapf(rows[i].txt, 300, "%s", S[i].name); rows[i].right[0] = 0; rows[i].a = A_BOLD; } return NS; }
+static int item_rows(int si) {
+    for (int i = 0; i < S[si].n; i++) {
+        Item *it = &S[si].it[i]; Val v;
+        snapf(rows[i].txt, 300, "%s", it->label); rows[i].a = 0;
+        if (it->type == T_ACTION) snapf(rows[i].right, 300, "↗");
+        else if (value_of(it, &v)) fmt(it, &v, rows[i].right, 300);
+        else snapf(rows[i].right, 300, "…");
+    }
+    return S[si].n;
+}
+static int value_rows(Item *it) {
+    Val v; int have = value_of(it, &v), n = nvalues(it); if (n > 600) n = 600;
+    for (int i = 0; i < n; i++) {
+        Val o = value_at(it, i); char f[256]; fmt(it, &o, f, sizeof f);
+        int m = have && same(it, &o, &v);
+        snapf(rows[i].txt, 300, "%s %s", m ? "›" : " ", f); rows[i].right[0] = 0; rows[i].a = m ? A_BOLD : 0;
+    }
+    return n;
+}
+static void about(int x, int wd, int top, int hgt) {
+    char lines[7][2][256]; int n = 0;
+    char host[256] = ""; gethostname(host, sizeof host);
+    struct utsname u; uname(&u);
+    char osn[256] = ""; char *os = slurp("/etc/os-release");
+    if (os) { char *p = strstr(os, "PRETTY_NAME="); if (p) { p += 12; if (*p == '"') p++; char *e = strpbrk(p, "\"\n"); if (e) *e = 0; snapf(osn, sizeof osn, "%s", p); } free(os); }
+    char cpu[256] = ""; char *ci = slurp("/proc/cpuinfo");
+    if (ci) { char *p = strstr(ci, "model name"); if (p) { p = strchr(p, ':'); if (p) { char *e = strchr(p, '\n'); if (e) *e = 0; snapf(cpu, sizeof cpu, "%s", trim(p + 1)); } } free(ci); }
+    char mem[128] = ""; char *mi = slurp("/proc/meminfo");
+    if (mi) { char *t = strstr(mi, "MemTotal:"), *a = strstr(mi, "MemAvailable:");
+        if (t && a) { double tot = atof(t + 9) / 1024, av = atof(a + 13) / 1024; snapf(mem, sizeof mem, "%.1f of %.1f GB used", (int)(tot - av) / 1024.0, (int)tot / 1024.0); } free(mi); }
+    char bat[128] = ""; char *cap = slurp("/sys/class/power_supply/BAT0/capacity");
+    char *ef = slurp("/sys/class/power_supply/BAT0/energy_full"), *ed = slurp("/sys/class/power_supply/BAT0/energy_full_design");
+    if (cap) { snapf(bat, sizeof bat, "%s%%", trim(cap)); if (ef && ed && atof(ed) > 0) { char h[64]; snapf(h, sizeof h, "  %d%% health", (int)(100 * atof(ef) / atof(ed) + 0.5)); strcat(bat, h); } }
+    free(cap); free(ef); free(ed);
+    char up[128] = ""; char *ut = slurp("/proc/uptime");
+    if (ut) { long s = atol(ut); free(ut);
+        long w = s / 604800, d = s / 86400 % 7, h = s / 3600 % 24, m = s / 60 % 60; Str o = {0};
+#define UP(v, name) if (v) sprintf_(&o, "%s%ld %s%s", o.n ? ", " : "", v, name, v == 1 ? "" : "s");
+        UP(w, "week") UP(d, "day") UP(h, "hour") UP(m, "minute")
+        snapf(up, sizeof up, "%s", o.s ? o.s : "0 minutes"); free(o.s); }
+#define L(k, v) do { snapf(lines[n][0], 256, "%s", k); snapf(lines[n][1], 256, "%s", v); n++; } while (0)
+    L("Computer", host); L("System", osn); L("Kernel", u.release); L("Processor", cpu); L("Memory", mem); L("Battery", bat); L("Uptime", up);
+    for (int i = 0; i < n && i < hgt / 2; i++) { putn(top + i * 2, x + 1, lines[i][0], A_GREY, wd - 1); putn(top + i * 2 + 1, x + 1, lines[i][1], A_BOLD, wd - 1); }
+}
+static void preview_item(int x, int wd, int top, int hgt) {
+    Item *it = item(); if (!it) return;
+    if (level == 1 && (it->type == T_BOOL || it->type == T_ENUM || it->type == T_INT || it->type == T_FLOAT)) {
+        int n = value_rows(it), idx = 0;
+        for (int i = 0; i < n; i++) if (starts(rows[i].txt, "›")) idx = i;
+        offs[2] = idx - hgt / 2 > 0 ? idx - hgt / 2 : 0;
+        for (int i = 0; i < hgt && i + offs[2] < n; i++) {
+            char l[400], f[400]; snapf(l, sizeof l, " %s", rows[i + offs[2]].txt); fit(f, sizeof f, l, wd);
+            putn(top + i, x, f, rows[i + offs[2]].a, wd);
+        }
+        return;
+    }
+    int y = top, ww = wd - 2 < 10 ? 10 : wd - 2;
+    putn(y++, x + 1, it->label, A_BOLD, wd - 1); y++;
+    /* word-wrap the description */
+    const char *d = it->desc;
+    while (*d && y < top + hgt) {
+        char line[512] = ""; int ll = 0;
+        while (*d) {
+            const char *e = d; while (*e && *e != ' ') e++;
+            int wl = u8len_n(d, e - d);
+            if (ll && ll + 1 + wl > ww) break;
+            if (ll) { strcat(line, " "); ll++; }
+            strncat(line, d, e - d); ll += wl;
+            d = *e ? e + 1 : e;
+        }
+        putn(y++, x + 1, line, A_GREY, wd - 1);
+    }
+    Val v; char f[256];
+    if (it->type == T_INFO) { y++; if (value_of(it, &v)) fmt(it, &v, f, sizeof f); else snapf(f, sizeof f, "…"); putn(y++, x + 1, f, A_BOLD, wd - 1); }
+    if (it->type == T_ACTION) { y++; putn(y++, x + 1, "Enter to open", A_GREY, wd - 1); }
+    if (level == 2) {
+        int n = nvalues(it); Val s = curs[2] < n ? value_at(it, curs[2]) : (Val){0};
+        value_of(it, &v); fmt(it, &v, f, sizeof f);
+        char l[300]; y++; snapf(l, sizeof l, "now  %s", f); putn(y++, x + 1, l, 0, wd - 1);
+        fmt(it, &s, f, sizeof f); snapf(l, sizeof l, "new  %s", f); putn(y++, x + 1, l, A_BOLD, wd - 1);
+        if ((it->type == T_INT || it->type == T_FLOAT) && s.ok) {
+            int bw = wd - 3 > 5 ? wd - 3 : 5, k = it->hi > it->lo ? (int)((s.n - it->lo) / (it->hi - it->lo) * bw + 0.5) : 0;
+            Str b = {0}; rep(&b, "■", k); rep(&b, "·", bw - k); y++; putn(y++, x + 1, b.s, 0, wd - 1); free(b.s);
+        }
+    }
+}
+static const char *HELPK[][2] = { { "j k / ↓ ↑", "move" }, { "l / → / Enter", "open / pick" }, { "h / ← / Esc", "back" }, { "gg  G", "top / bottom" },
+    { "Space", "toggle on/off" }, { "+  -", "change value in place" }, { "q", "quit" }, { "~ ?", "this help" } };
+static void draw_help(void) {
+    int nh = 8, bw = W - 4 < 44 ? W - 4 : 44, bh = nh + 4, y0 = (H - bh) / 2, x0 = (W - bw) / 2;
+    Str t = {0};
+    for (int y = 0; y < bh; y++) { t.n = 0; rep(&t, " ", bw); put(y0 + y, x0, t.s, 0); }
+    t.n = 0; sputs(&t, "┌"); rep(&t, "─", bw - 2); sputs(&t, "┐"); put(y0, x0, t.s, A_GREY);
+    t.n = 0; sputs(&t, "└"); rep(&t, "─", bw - 2); sputs(&t, "┘"); put(y0 + bh - 1, x0, t.s, A_GREY); free(t.s);
+    for (int y = 1; y < bh - 1; y++) { put(y0 + y, x0, "│", A_GREY); put(y0 + y, x0 + bw - 1, "│", A_GREY); }
+    put(y0, x0 + 2, " Keys ", A_BOLD);
+    for (int i = 0; i < nh; i++) { char k[64]; fit(k, sizeof k, HELPK[i][0], 16); put(y0 + 2 + i, x0 + 3, k, A_BOLD); put(y0 + 2 + i, x0 + 19, HELPK[i][1], A_GREY); }
+}
+static void draw(void) {
+    clr();
+    if (H < 10 || W < 50) { put(0, 0, "window too small", 0); flush(); return; }
+    frame(NULL, NULL);
+    const char *hint = " h/l move  ⏎ pick  ~ help  q quit ";
+    char path[600]; Item *it = item();
+    snapf(path, sizeof path, " System Preferences › %s%s%s ", S[curs[0]].name, level >= 1 && it ? " › " : "", level >= 1 && it ? it->label : "");
+    putn(0, 2, path, A_BOLD, W - 4);
+    put(H - 1, W - u8len(hint) - 2 > 2 ? W - u8len(hint) - 2 : 2, hint, A_GREY);
+    if (msg[0]) { char m[300], c[300]; cut(c, sizeof c, msg, W - u8len(hint) - 8); snapf(m, sizeof m, " %s ", c); put(H - 1, 2, m, 0); }
+    int top = 1, hgt = H - 2, inner = W - 2;
+    int c1 = inner * 2 / 9 > 16 ? inner * 2 / 9 : 16, c2 = inner * 4 / 9 > 26 ? inner * 4 / 9 : 26, c3 = inner - c1 - c2 - 2;
+    int x1 = 1, x2 = 1 + c1 + 1, x3 = x2 + c2 + 1;
+    for (int y = top; y < top + hgt; y++) { put(y, x2 - 1, "│", A_GREY); put(y, x3 - 1, "│", A_GREY); }
+    int n;
+    if (level == 0) {
+        Row sys = { "System", "", A_BOLD }; col(x1, c1, &sys, 1, 0, 2, 0, top, hgt);   /* uses offs[2] = 0 */
+        n = sec_rows(); col(x2, c2, rows, n, curs[0], 0, 1, top, hgt);
+        if (!strcmp(S[curs[0]].name, "About")) about(x3, c3, top, hgt);
+        else { n = item_rows(curs[0]); col(x3, c3, rows, n, -1, 2, 0, top, hgt); }
+    } else if (level == 1) {
+        n = sec_rows(); col(x1, c1, rows, n, curs[0], 0, 0, top, hgt);
+        n = item_rows(curs[0]); col(x2, c2, rows, n, curs[1], 1, 1, top, hgt);
+        preview_item(x3, c3, top, hgt);
+    } else {
+        n = item_rows(curs[0]); col(x1, c1, rows, n, curs[1], 1, 0, top, hgt);
+        n = value_rows(it); col(x2, c2, rows, n, curs[2], 2, 1, top, hgt);
+        preview_item(x3, c3, top, hgt);
+    }
+    if (help) draw_help();
+    flush();
+}
+
+/* ------------------------------------------------------------------ input */
+static int count(void) { return level == 0 ? NS : level == 1 ? nitems() : item() ? nvalues(item()) : 0; }
+static void move(int d, int absolute) {
+    int n = count(); if (!n) return;
+    int v = absolute >= 0 ? absolute : curs[level] + d;
+    curs[level] = v < 0 ? 0 : v > n - 1 ? n - 1 : v;
+    if (level == 0) { curs[1] = 0; offs[1] = 0; }
+}
+static void enter(void) {
+    if (level == 0) { if (nitems()) level = 1; return; }
+    Item *it = item(); if (!it) return;
+    if (level == 1) {
+        if (it->type == T_ACTION) { action(it); return; }
+        if (it->type == T_INFO) return;
+        curs[2] = value_index(it); offs[2] = 0; level = 2;
+    } else {
+        if (nvalues(it)) { Val v = value_at(it, curs[2]); do_set(it, &v); }
+        level = 1;
+    }
+}
+static void step(int d) {
+    Item *it = item(); if (!it || !(it->type == T_BOOL || it->type == T_ENUM || it->type == T_INT || it->type == T_FLOAT)) return;
+    int n = nvalues(it); if (!n) return;
+    int i = value_index(it) + d;
+    if (it->type == T_INT || it->type == T_FLOAT) i = i < 0 ? 0 : i > n - 1 ? n - 1 : i; else i = ((i % n) + n) % n;
+    Val v = value_at(it, i); do_set(it, &v);
+}
+
+int main(int argc, char **argv) {
+    snapf(HOME_, sizeof HOME_, "%s", getenv("HOME") ? getenv("HOME") : "/");
+    snapf(PREFS, sizeof PREFS, "%s/.config/lite/prefs.json", HOME_);
+    snapf(WAYBAR, sizeof WAYBAR, "%s/.config/waybar/config.jsonc", HOME_);
+    snapf(WAYBAR_CSS, sizeof WAYBAR_CSS, "%s/.config/waybar/style.css", HOME_);
+    snapf(HYPRIDLE, sizeof HYPRIDLE, "%s/.config/hypr/hypridle.conf", HOME_);
+    snapf(WALLS, sizeof WALLS, "%s/Pictures/Wallpapers", HOME_);
+    snapf(EE_OUT, sizeof EE_OUT, "%s/.config/easyeffects/output", HOME_);
+    snapf(EE_IN, sizeof EE_IN, "%s/.config/easyeffects/input", HOME_);
+    setenv("LC_ALL", "C.UTF-8", 0);
+    load_prefs();
+    if (argc > 1 && !strcmp(argv[1], "--apply")) { apply_input(); apply_night(); return 0; }
+    build();
+    if (argc > 1) for (int i = 0; i < NS; i++) if (!strcasecmp(S[i].name, argv[1])) { curs[0] = i; level = S[i].n ? 1 : 0; }
+    tui_begin(0);
+    int pending_g = 0;
+    for (;;) {
+        draw();
+        int k = tui_key(1000);
+        if (k == K_NONE || k == K_JOB || k == K_RESIZE) continue;
+        if (help) { help = 0; continue; }
+        if (pending_g) { pending_g = 0; if (k == 'g') { move(0, 0); continue; } }
+        if (k == 'q') return 0;
+        else if (k == 'k' || k == K_UP) move(-1, -1);
+        else if (k == 'j' || k == K_DOWN) move(1, -1);
+        else if (k == 'l' || k == K_RIGHT || k == K_ENTER) enter();
+        else if (k == 'h' || k == K_LEFT || k == K_ESC || k == K_BS || k == 127) { if (level > 0) level--; else if (k == K_ESC) return 0; }
+        else if (k == 'g') pending_g = 1;
+        else if (k == 'G') move(0, count() > 0 ? count() - 1 : 0);
+        else if (k == ' ' && level == 1) {
+            Item *it = item(); Val v;
+            if (it && it->type == T_BOOL) { value_of(it, &v); v.n = !v.n; v.ok = 1; do_set(it, &v); }
+            else if (it && it->type == T_ACTION) action(it);
+        }
+        else if ((k == '+' || k == '=' || k == 'L') && level == 1) step(1);
+        else if ((k == '-' || k == '_' || k == 'H') && level == 1) step(-1);
+        else if (k == '~' || k == '?') help = 1;
+    }
+}

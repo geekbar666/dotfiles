@@ -1,0 +1,191 @@
+/* dsh: fast Hyprland helper for ds (2026-11-29). Replaces the python3 + hyprctl calls in ds and ds-popup-watch.
+ *   dsh popup SIZE CMD...   open CMD in a black & white foot popup under the click (env POPUP_NAME, POPUP_GAP, DS_CURSOR)
+ *   dsh watch TITLE         close that popup when another window gets focus (what ds-popup-watch did)
+ *   dsh cursor              print "x,y"
+ *   dsh activeclass         print the focused window's class */
+#include "lt.h"
+
+typedef struct { char addr[64], cls[128], title[512]; } Client;
+typedef struct { Client c[256]; int n; } Clients;
+static void clients_cb(void *ctx, char path[][128], int d, const char *v, int s) {
+    Clients *cs = ctx; (void)s;
+    if (d != 2) return;
+    int i = atoi(path[0]); if (i < 0 || i >= 256) return;
+    if (i >= cs->n) { for (int k = cs->n; k <= i; k++) memset(&cs->c[k], 0, sizeof(Client)); cs->n = i + 1; }
+    if (!strcmp(path[1], "address")) snapf(cs->c[i].addr, 64, "%s", v);
+    else if (!strcmp(path[1], "class")) snapf(cs->c[i].cls, 128, "%s", v);
+    else if (!strcmp(path[1], "title")) snapf(cs->c[i].title, 512, "%s", v);
+}
+static void get_clients(Clients *cs) { cs->n = 0; char *j = hypr("j/clients"); json_walk(j, clients_cb, cs); free(j); }
+static int popups_open(void) {
+    static Clients cs; get_clients(&cs);
+    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup")) return 1;
+    return 0;
+}
+
+static void cursorpos(int *x, int *y) {
+    const char *e = getenv("DS_CURSOR");
+    *x = *y = -1;
+    if (e && *e) { sscanf(e, "%d,%d", x, y); return; }
+    char *r = hypr("cursorpos"); sscanf(r, "%d, %d", x, y); free(r);
+}
+
+typedef struct { int x, y, w, h, focused, got; } Mon;
+typedef struct { Mon m[16]; int n; } Mons;
+static void mons_cb(void *ctx, char path[][128], int d, const char *v, int s) {
+    Mons *ms = ctx; (void)s;
+    if (d != 2) return;
+    int i = atoi(path[0]); if (i < 0 || i >= 16) return;
+    if (i >= ms->n) ms->n = i + 1;
+    Mon *m = &ms->m[i];
+    if (!strcmp(path[1], "x")) m->x = atoi(v);
+    else if (!strcmp(path[1], "y")) m->y = atoi(v);
+    else if (!strcmp(path[1], "width")) m->w = atoi(v);
+    else if (!strcmp(path[1], "height")) m->h = atoi(v);
+    else if (!strcmp(path[1], "focused")) m->focused = !strcmp(v, "true");
+}
+/* tallest waybar layer (from j/layers: each layer object lists "h" before "namespace") */
+static int bar_height(void) {
+    char *j = hypr("j/layers"); int best = 0, lasth = 0;
+    for (char *p = j; *p; p++) {
+        if (*p != '"') continue;
+        if (starts(p, "\"h\":")) lasth = atoi(p + 4);
+        else if (starts(p, "\"namespace\": \"waybar\"") && lasth > best) best = lasth;
+    }
+    free(j);
+    return best;
+}
+
+static int cmd_popup(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *size = argv[0];
+    char name[256]; const char *pn = getenv("POPUP_NAME");
+    snapf(name, sizeof name, "ds:%s", pn && *pn ? pn : argv[1]);
+    /* only one popup at a time: clicking the same icon again closes it, another icon replaces it */
+    static Clients cs; get_clients(&cs);
+    int same = 0, any = 0;
+    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup")) {
+        any = 1;
+        hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", cs.c[i].addr);
+        if (!strcmp(cs.c[i].title, name)) same = 1;
+    }
+    if (any && same) return 0;
+    int cols = 80, rows = 24; sscanf(size, "%dx%d", &cols, &rows);
+    int pw = cols * 9, ph = rows * 20;   /* cell = 9x20 px (JetBrains Mono 11 in foot) */
+    int cx, cy; cursorpos(&cx, &cy);
+    static Mons ms; ms.n = 0; memset(ms.m, 0, sizeof ms.m);
+    char *mj = hypr("j/monitors"); json_walk(mj, mons_cb, &ms); free(mj);
+    Mon m = { 0, 0, 1920, 1080, 1, 1 };
+    for (int i = 0; i < ms.n; i++) if (ms.m[i].focused) { m = ms.m[i]; break; }
+    int bar = bar_height(), x, y;
+    const char *gap = getenv("POPUP_GAP");
+    if (cx >= 0 && cy <= m.y + bar) { x = cx - pw / 2; y = m.y + bar + (gap ? atoi(gap) : 0); }   /* under the click, flush with the bar */
+    else { x = m.x + (m.w - pw) / 2; y = m.y + (m.h - ph) / 2; }                                 /* from the keyboard: centred */
+    if (x < m.x) x = m.x;
+    if (x + pw > m.x + m.w) x = m.x + m.w - pw;
+    hyprf("eval hl.window_rule({ name = \"ds-popup-pos\", match = { class = \"^ds-popup$\" }, float = true, move = \"%d %d\" })", x, y);
+    /* watcher: closes the popup when you click another window */
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        if (fork() == 0) {
+            int dn = open("/dev/null", O_RDWR); dup2(dn, 0); dup2(dn, 1); dup2(dn, 2);
+            char self[4096]; ssize_t k = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (k > 0) { self[k] = 0; execl(self, "dsh", "watch", name, (char *)NULL); }
+            _exit(1);
+        }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+    /* foot server if it is up (instant), plain foot otherwise */
+    char sock[512]; const char *rt = getenv("XDG_RUNTIME_DIR");
+    snapf(sock, sizeof sock, "%s/foot.sock", rt ? rt : "/tmp");
+    int ok = 0; { int fd = unix_connect(sock); if (fd >= 0) { ok = 1; close(fd); } }
+    char *av[256]; int n = 0;
+    av[n++] = ok ? "footclient" : "foot";
+    av[n++] = "-a"; av[n++] = "ds-popup"; av[n++] = "-T"; av[n++] = name;
+    av[n++] = "-o"; av[n++] = "locked-title=yes"; av[n++] = "-W"; av[n++] = (char *)size;
+    av[n++] = "-o"; av[n++] = "pad=0x0";
+    for (int i = 1; i < argc && n < 254; i++) av[n++] = argv[i];
+    av[n] = NULL;
+    execvp(av[0], av);
+    if (ok) { av[0] = "foot"; execvp("foot", av); }
+    return 127;
+}
+
+/* ---- watch: while a popup is open only clicks move focus (follow_mouse 0); restore when none is left */
+static char savef[512];
+static int getopt_int(const char *name) {
+    char req[256]; snapf(req, sizeof req, "j/getoption %s", name);
+    char *r = hypr(req), *p = strstr(r, "\"int\":"); int v = p ? atoi(p + 6) : 1; free(r); return v;
+}
+static void follow(int on) {
+    if (!on) {
+        if (access(savef, F_OK)) {   /* remember the user's values once (popups can replace each other) */
+            char b[128]; snapf(b, sizeof b, "{\"fm\": %d, \"fs\": %d}\n", getopt_int("input:follow_mouse"), getopt_int("input:float_switch_override_focus"));
+            spit(savef, b);
+        }
+        free(hypr("eval hl.config({ input = { follow_mouse = 0, float_switch_override_focus = 0 } })"));
+    } else {
+        int fm = 1, fs = 1; char *t = slurp(savef);
+        if (t) { char *p = strstr(t, "\"fm\":"); if (p) fm = atoi(p + 5); p = strstr(t, "\"fs\":"); if (p) fs = atoi(p + 5); free(t); }
+        hyprf("eval hl.config({ input = { follow_mouse = %d, float_switch_override_focus = %d } })", fm, fs);
+        unlink(savef);
+    }
+}
+static const char *short_addr(const char *a) { return starts(a, "0x") ? a + 2 : a; }
+static char my_addr[64];
+static void finish(int close_it) {
+    if (close_it) hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", my_addr);
+    sleep_ms(100);
+    if (!popups_open()) follow(1);
+    exit(0);
+}
+static int cmd_watch(const char *title) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    snapf(savef, sizeof savef, "%s/ds-popup-focus.json", rt ? rt : "/tmp");
+    int ev = unix_connect(hypr_sock(".socket2.sock"));   /* connect first so no event is missed */
+    if (ev < 0) return 1;
+    static Clients cs;
+    for (int t = 0; t < 150 && !my_addr[0]; t++) {   /* wait up to 3 s for our window */
+        get_clients(&cs);
+        for (int i = 0; i < cs.n; i++)
+            if (!strcmp(cs.c[i].cls, "ds-popup") && !strcmp(cs.c[i].title, title)) snapf(my_addr, sizeof my_addr, "%s", cs.c[i].addr);
+        if (!my_addr[0]) sleep_ms(20);
+    }
+    if (!my_addr[0]) return 0;
+    follow(0);   /* no focus dispatch: Hyprland would warp the pointer to the popup's centre */
+    const char *me = short_addr(my_addr);
+    Str buf = {0}; char rb[8192];
+    for (;;) {
+        ssize_t n = read(ev, rb, sizeof rb);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) finish(0);
+        sadd(&buf, rb, n);
+        char *line = buf.s, *nl;
+        while ((nl = strchr(line, '\n'))) {
+            *nl = 0;
+            char *arg = strstr(line, ">>");
+            if (arg) {
+                *arg = 0; arg += 2;
+                if (!strcmp(line, "closewindow") && !strcmp(short_addr(arg), me)) finish(0);
+                if (!strcmp(line, "activewindowv2") && *arg && strcmp(short_addr(arg), me)) finish(1);
+            }
+            line = nl + 1;
+        }
+        size_t rest = buf.s + buf.n - line; memmove(buf.s, line, rest); buf.n = rest; buf.s[rest] = 0;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | cursor | activeclass\n", stderr); return 2; }
+    if (!strcmp(argv[1], "popup")) return cmd_popup(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "watch") && argc > 2) return cmd_watch(argv[2]);
+    if (!strcmp(argv[1], "cursor")) { int x, y; unsetenv("DS_CURSOR"); cursorpos(&x, &y); printf("%d,%d\n", x, y); return 0; }
+    if (!strcmp(argv[1], "activeclass")) {
+        char *r = hypr("j/activewindow"), *p = strstr(r, "\"class\": \"");
+        if (p) { p += 10; char *e = strchr(p, '"'); if (e) *e = 0; puts(p); } else puts("");
+        free(r); return 0;
+    }
+    return 2;
+}

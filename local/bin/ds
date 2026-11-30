@@ -9,37 +9,11 @@ WALLS="$HOME/Pictures/Wallpapers"
 menu() { fuzzel --dmenu --prompt="$1  " --lines="${2:-8}" --width=28; }
 # black & white terminal popup (foot, floats via the ds-popup window rule); $1 = size hint, rest = command
 popup() {
-    size="$1"; shift
-    # place it under the icon that was clicked: centred on the pointer, just below the bar, kept on screen.
-    # Opened from the keyboard (pointer not on the bar) it is centred on the screen instead. Cell = 9x20 px (foot font).
-    # only one popup at a time: clicking the same icon again closes it, another icon replaces it
-    name="ds:${POPUP_NAME:-$1}"   # POPUP_NAME: own toggle name (menus share menu-tui)
-    open=$(hyprctl clients -j | python3 -c "import json,sys
-for c in json.load(sys.stdin):
-    if c['class'] == 'ds-popup': print(c['address'], c['title'])")
-    if [ -n "$open" ]; then
-        echo "$open" | while read -r addr title; do hyprctl dispatch "hl.dsp.window.close({ window = \"address:$addr\" })" >/dev/null; done
-        echo "$open" | awk '{print $2}' | grep -qx "$name" && return 0
-    fi
-    cols=${size%x*}; rows=${size#*x}; pw=$((cols * 9)); ph=$((rows * 20))
-    set -- "$@"
-    pos=${DS_CURSOR:-$(hyprctl cursorpos 2>/dev/null | tr -d ' ')}   # DS_CURSOR="x,y" overrides (testing)
-    cx=${pos%,*}; cy=${pos#*,}
-    mon=$(hyprctl monitors -j | python3 -c "import json,sys; m=[m for m in json.load(sys.stdin) if m['focused']][0]; print(m['x'], m['y'], m['width'], m['height'])")
-    set -- $mon "$@"; mx=$1; my=$2; mw=$3; mh=$4; shift 4
-    bar=$(hyprctl layers -j | python3 -c "import json,sys
-d=json.load(sys.stdin); print(max([l['h'] for v in d.values() for ls in v['levels'].values() for l in ls if l['namespace']=='waybar'] or [0]))")
-    if [ -n "$cx" ] && [ "$cy" -le $((my + bar)) ] 2>/dev/null; then
-        x=$((cx - pw / 2)); y=$((my + bar + ${POPUP_GAP:-0}))   # centred on the click, flush under the bar
-    else
-        x=$((mx + (mw - pw) / 2)); y=$((my + (mh - ph) / 2))
-    fi
-    # not enough room to centre: flush against the screen edge
-    [ "$x" -lt "$mx" ] && x=$mx
-    [ $((x + pw)) -gt $((mx + mw)) ] && x=$((mx + mw - pw))
-    hyprctl eval "hl.window_rule({ name = \"ds-popup-pos\", match = { class = \"^ds-popup\$\" }, float = true, move = \"$x $y\" })" >/dev/null
-    setsid ds-popup-watch "$name" >/dev/null 2>&1 &   # closes it when you click another window
-    footclient -a ds-popup -T "$name" -o locked-title=yes -W "$size" -o pad=0x0 "$@" 2>/dev/null || foot -a ds-popup -T "$name" -o locked-title=yes -W "$size" -o pad=0x0 "$@"
+    # place it under the icon that was clicked (centred on the pointer, flush under the bar, kept on screen); from the
+    # keyboard it is centred. One popup at a time: clicking the same icon again closes it, another icon replaces it.
+    # All of that (and the click-off watcher) is done by dsh, the C helper in ~/.local/src/lite-tools (2026-11-29).
+    # Env: POPUP_NAME (own toggle name), POPUP_GAP, DS_CURSOR="x,y" (testing).
+    dsh popup "$@"
 }
 # dropdown menu under the click (menu-tui): dropdown NAME "Label|Shortcut" ... ; sets $c to the chosen label.
 # Clicking elsewhere / Esc chooses nothing (returns 1).
@@ -66,6 +40,7 @@ start_lite() {
     setsid mako >/dev/null 2>&1 &
     rm -f "$WOB"; mkfifo "$WOB"
     setsid sh -c "tail -f '$WOB' | wob" >/dev/null 2>&1 &
+    systemctl --user start foot-server.socket   # foot server for instant popups/terminals (its graphical-session.target never starts under plain Hyprland)
     pgrep -x hypridle >/dev/null || setsid hypridle >/dev/null 2>&1 &
     system-prefs --apply >/dev/null 2>&1 &   # keyboard/mouse + night light from ~/.config/lite/prefs.json
     pgrep -f "wl-paste --type text --watch cliphist" >/dev/null || setsid wl-paste --type text --watch cliphist store >/dev/null 2>&1 &
@@ -132,8 +107,8 @@ power-mode)
     dropdown power-mode "power-saver|$([ "$now" = power-saver ] && echo ●)" "balanced|$([ "$now" = balanced ] && echo ●)" "performance|$([ "$now" = performance ] && echo ●)" || exit 0
     powerprofilesctl set "$c" && notify-send -t 1500 "Power mode: $c" ;;
 appmenu)        # macOS-style menus on the bar: ds appmenu app|file|edit|view|window|help (opens under the click)
-    export DS_CURSOR="${DS_CURSOR:-$(hyprctl cursorpos 2>/dev/null | tr -d ' ')}"   # popups chosen from the menu open under the same label
-    cls=$(hyprctl activewindow -j | python3 -c "import json,sys; print(json.load(sys.stdin).get('class') or '')")
+    export DS_CURSOR="${DS_CURSOR:-$(dsh cursor)}"   # popups chosen from the menu open under the same label
+    cls=$(dsh activeclass)
     # keys go to the app after the menu closes (ydotool, Linux key codes)
     keys() { sleep 0.3; ydotool key "$@" >/dev/null 2>&1; }
     CTRL=29; SHIFT=42

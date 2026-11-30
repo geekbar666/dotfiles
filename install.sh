@@ -10,6 +10,7 @@ put() {   # put <source in repo> <target>
 find config -type f | while read -r f; do put "$f" "$HOME/.$f"; done
 find local -type f -o -type l | while read -r f; do put "$f" "$HOME/.$f"; done
 chmod +x "$HOME"/.local/bin/* "$HOME"/.config/hypr/scripts/*.sh
+make -C "$HOME/.local/src/lite-tools" install   # C popups + dsh helper (needs gcc + make)
 mkdir -p "$HOME/Pictures/Wallpapers" "$HOME/Pictures/Screenshots"
 cp -n wallpapers/* "$HOME/Pictures/Wallpapers/"
 [ -d "$bak" ] && echo "Old files moved to $bak"

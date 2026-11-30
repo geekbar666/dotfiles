@@ -13,3 +13,4 @@ fonts-jetbrains-mono fonts-font-awesome
 #   meson setup build --prefix=$HOME/.local; needs meson ninja-build scdoc libinih-dev libsystemd-dev pkg-config)
 socat
 greetd
+gcc make   # builds the C popups in local/src/lite-tools

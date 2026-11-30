@@ -20,7 +20,7 @@ sudo apt install $(grep -v '^#' packages.txt)   # plus the hand-installed tools 
 | `config/xdg-desktop-portal*` | yazi as the file picker for every app's Open/Save dialog (via xdg-desktop-portal-termfilechooser) |
 | `config/lite/` | System Preferences settings + keyboard shortcut cheat sheet |
 | `local/bin/ds` | desktop dispatcher (keybinds, popups, menus) |
-| `local/bin/*-tui`, `system-prefs` | black & white terminal popups: Wi-Fi, Bluetooth, sound, calendar, run box, menus, settings |
+| `local/src/lite-tools/` | C sources for the black & white terminal popups (`*-tui`, `system-prefs`: Wi-Fi, Bluetooth, sound, calendar, run box, menus, settings) and `dsh` (fast Hyprland helper for `ds`). `install.sh` builds them into `~/.local/bin` |
 | `local/bin/nm-applet-after-unlock` | starts nm-applet after the login lock, with its tray icon hidden |
 | `local/share/applications/` | launchers for Helium, ncspot, yazi, task manager |
 | `wallpapers/` | fish ASCII wallpaper |
