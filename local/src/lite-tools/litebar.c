@@ -7,6 +7,8 @@
  * Every notification is also appended to ~/.local/state/lite/notifications.tsv for the bell (filled = unread,
  * hover = newest, click = notif-tui). DND = file ~/.local/state/lite/dnd. SIGUSR2 re-reads history + DND,
  * SIGRTMIN+1 dismisses all pop-ups (notif-tui does that when it opens).
+ * Keep awake (2026-11-30): while ncspot plays (its IPC socket) to Bluetooth headphones (default sink bluez_output.*),
+ * hold a logind inhibitor on handle-lid-switch + sleep, so closing the lid doesn't suspend; Hyprland turns the screen off.
  *   left : logo · app name · File Edit View Window Help      right: tray · wifi · bluetooth · sound · battery · clock
  * Libraries: wayland-client + wlr-layer-shell, fcft + pixman (shared with the foot server), sd-bus (libsystemd),
  * libpulse (volume, declared by hand below, no -dev package needed), libpng (tray icons from the icon theme).
@@ -521,9 +523,13 @@ static void sink_cb(pa_context *c, const pa_sink_info *i, int eol, void *ud) {
     if (i->description) snprintf(sink_desc, sizeof sink_desc, "%s", i->description);
     if (v != vol || i->mute != muted) { vol = v; muted = i->mute; need_draw = 1; }
 }
+static int bt_sink;   /* default output is Bluetooth (bluez_output.*) */
+static void keepawake_update(void);
 static void server_cb(pa_context *c, const pa_server_info *i, void *ud) {
     (void)ud;
     if (!i || !i->default_sink_name) return;
+    int b = !strncmp(i->default_sink_name, "bluez_output.", 13);
+    if (b != bt_sink) { bt_sink = b; keepawake_update(); }
     pa_operation *o = pa_context_get_sink_info_by_name(c, i->default_sink_name, sink_cb, NULL);
     if (o) pa_operation_unref(o);
 }
@@ -1047,6 +1053,50 @@ static void notif_init(void) {
     snprintf(notif_seen_path, sizeof notif_seen_path, "%s/notifications.seen", dir);
     snprintf(dnd_path, sizeof dnd_path, "%s/dnd", dir);
     notif_load();
+}
+
+/* ---------------------------------------------------------------- keep awake while Spotify plays on BT headphones */
+static int ncs_fd = -1, ncs_playing, inh_fd = -1; static long long ncs_retry_at;
+static char ncs_buf[16384]; static size_t ncs_len;
+static void keepawake_update(void) {
+    int want = ncs_playing && bt_sink;
+    if (want && inh_fd < 0 && sysbus) {
+        sd_bus_error e = SD_BUS_ERROR_NULL; sd_bus_message *r = NULL;
+        if (sd_bus_call_method(sysbus, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+                &e, &r, "ssss", "handle-lid-switch:sleep", "litebar", "Spotify playing on Bluetooth headphones", "block") >= 0) {
+            int fd = -1;
+            if (sd_bus_message_read(r, "h", &fd) >= 0 && fd >= 0) inh_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        } else fprintf(stderr, "litebar: inhibit: %s\n", e.message ? e.message : "failed");
+        sd_bus_message_unref(r); sd_bus_error_free(&e);
+    } else if (!want && inh_fd >= 0) { close(inh_fd); inh_fd = -1; }
+}
+static void ncs_connect(void) {   /* ncspot's IPC socket: sends a JSON status line now and on every change */
+    ncs_retry_at = 0;
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof a.sun_path, "%s/ncspot/ncspot.sock", rt ? rt : "/run/user/1000");
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { if (fd >= 0) close(fd); ncs_retry_at = now_ms() + 5000; return; }
+    ncs_fd = fd; ncs_len = 0;
+}
+static void ncs_read(void) {
+    ssize_t r = read(ncs_fd, ncs_buf + ncs_len, sizeof ncs_buf - 1 - ncs_len);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {   /* ncspot quit */
+        close(ncs_fd); ncs_fd = -1; ncs_retry_at = now_ms() + 5000;
+        if (ncs_playing) { ncs_playing = 0; keepawake_update(); }
+        return;
+    }
+    if (r < 0) return;
+    ncs_len += r; ncs_buf[ncs_len] = 0;
+    char *s = ncs_buf, *nl;
+    while ((nl = strchr(s, '\n'))) {
+        *nl = 0;
+        int p = !strncmp(s, "{\"mode\":{\"Playing\"", 18);
+        if (p != ncs_playing) { ncs_playing = p; keepawake_update(); }
+        s = nl + 1;
+    }
+    ncs_len = strlen(s); memmove(ncs_buf, s, ncs_len);
+    if (ncs_len >= sizeof ncs_buf - 1) ncs_len = 0;
 }
 
 /* ---------------------------------------------------------------- notification pop-ups (replaces mako) */
@@ -1760,6 +1810,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (hyfd >= 0) { ihy = n; f[n++] = (struct pollfd){ hyfd, POLLIN, 0 }; }
     isig = n; f[n++] = (struct pollfd){ sigfd, POLLIN, 0 };
     if (menu_fd >= 0) { imenu = n; f[n++] = (struct pollfd){ menu_fd, POLLIN, 0 }; }
+    int incs = -1; if (ncs_fd >= 0) { incs = n; f[n++] = (struct pollfd){ ncs_fd, POLLIN, 0 }; }
 
     long long now = now_ms();
     int to = timeout;
@@ -1769,6 +1820,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     to = min_to(to, next_bat > now ? (int)(next_bat - now) : 0);
     if (hy_retry_at) to = min_to(to, hy_retry_at > now ? (int)(hy_retry_at - now) : 0);
     if (pa_retry_at) to = min_to(to, pa_retry_at > now ? (int)(pa_retry_at - now) : 0);
+    if (ncs_retry_at) to = min_to(to, ncs_retry_at > now ? (int)(ncs_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
     if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);
     { long long ne = np_next_expire(); if (ne) to = min_to(to, ne > now ? (int)(ne - now) : 0); }
@@ -1803,6 +1855,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (now >= next_clock) clock_update();
     if (now >= next_bat) { bat_update(); next_bat = now + 5000; }
     if (hy_retry_at && now >= hy_retry_at) { hy_retry_at = 0; hypr_init(); }
+    if (incs >= 0 && f[incs].revents) ncs_read();
+    if (ncs_fd < 0 && ncs_retry_at && now >= ncs_retry_at) ncs_connect();
     if (tip_due && now >= tip_due) { tip_due = 0; tip_show(); }
     if (tip_surf && now >= tip_refresh) tip_dirty = 1;
     np_expire(now);
@@ -1857,6 +1911,7 @@ int main(void) {
 
     bat_update(); next_bat = now_ms() + 5000;
     notif_init(); dnd_load();
+    ncs_connect();
     hypr_init();
 
     for (;;) {
