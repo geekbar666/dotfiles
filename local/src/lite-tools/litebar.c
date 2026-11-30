@@ -577,6 +577,28 @@ static void bat_update(void) {
     if (!read_file(p, v, sizeof v)) v[0] = 0;
     if (cap != bat_cap || strcmp(v, bat_status)) { bat_cap = cap; snprintf(bat_status, sizeof bat_status, "%s", v); need_draw = 1; }
 }
+/* power draw samples for the time-left estimate (2026-11-30): once a second while discharging; the estimate uses the
+ * highest draw of the last 6 s, so a quiet moment doesn't promise too much time */
+#define PW_WINDOW_MS 6000
+static struct { long long t, uw; } pw_s[16]; static int pw_n, pw_i;
+static long long next_pw;
+static long long bat_ll(const char *name) {
+    char p[300], v[64]; snprintf(p, sizeof p, "%s/%s", bat_dir, name);
+    return read_file(p, v, sizeof v) ? atoll(v) : -1;
+}
+static void pw_sample(void) {
+    if (!*bat_dir || strcmp(bat_status, "Discharging")) { pw_n = 0; return; }
+    long long pw = bat_ll("power_now");
+    if (pw == -1) { long long c = bat_ll("current_now"), v = bat_ll("voltage_now"); if (c < 0) c = -c; pw = v > 0 ? c * (v / 1000) / 1000 : -1; }
+    if (pw == -1) return;
+    if (pw < 0) pw = -pw;   /* some batteries report discharge as negative */
+    pw_s[pw_i].t = now_ms(); pw_s[pw_i].uw = pw; pw_i = (pw_i + 1) % 16; if (pw_n < 16) pw_n++;
+}
+static long long pw_max_recent(void) {   /* highest draw (µW) in the last PW_WINDOW_MS, -1 if none */
+    long long now = now_ms(), m = -1;
+    for (int i = 0; i < pw_n; i++) if (now - pw_s[i].t <= PW_WINDOW_MS && pw_s[i].uw > m) m = pw_s[i].uw;
+    return m;
+}
 static void clock_update(void) {
     time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
     char s[64]; strftime(s, sizeof s, clock_fmt, &tm);
@@ -1465,6 +1487,7 @@ static int rows_battery(Row *rows) {
     if (pw < 0) pw = -pw;
     int chg = !strcmp(bat_status, "Charging"), dis = !strcmp(bat_status, "Discharging");
     char d[48] = "";
+    if (dis) { pw_sample(); long long m = pw_max_recent(); if (m > pw) pw = m; }   /* worst moment of the last 6 s */
     if ((dis || chg) && pw > 0 && en >= 0) {
         double h = dis ? (double)en / pw : ef > en ? (double)(ef - en) / pw : 0;
         char t[32];
@@ -1818,6 +1841,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     to = min_to(to, bus_timeout_ms(userbus));
     to = min_to(to, next_clock > now ? (int)(next_clock - now) : 0);
     to = min_to(to, next_bat > now ? (int)(next_bat - now) : 0);
+    if (!strcmp(bat_status, "Discharging")) to = min_to(to, next_pw > now ? (int)(next_pw - now) : 0);
     if (hy_retry_at) to = min_to(to, hy_retry_at > now ? (int)(hy_retry_at - now) : 0);
     if (pa_retry_at) to = min_to(to, pa_retry_at > now ? (int)(pa_retry_at - now) : 0);
     if (ncs_retry_at) to = min_to(to, ncs_retry_at > now ? (int)(ncs_retry_at - now) : 0);
@@ -1854,6 +1878,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     now = now_ms();
     if (now >= next_clock) clock_update();
     if (now >= next_bat) { bat_update(); next_bat = now + 5000; }
+    if (now >= next_pw) { pw_sample(); next_pw = now + 1000; }
     if (hy_retry_at && now >= hy_retry_at) { hy_retry_at = 0; hypr_init(); }
     if (incs >= 0 && f[incs].revents) ncs_read();
     if (ncs_fd < 0 && ncs_retry_at && now >= ncs_retry_at) ncs_connect();
