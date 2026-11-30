@@ -8,4 +8,6 @@ network-manager-gnome bluez power-profiles-daemon xdg-dbus-proxy
 wireplumber playerctl fastfetch btop
 fonts-jetbrains-mono fonts-font-awesome
 # Not in Debian (install by hand into ~/.local/bin): awww (wallpaper daemon), yazi + ya, ncspot, Helium browser,
-# a Nerd Font (JetBrainsMono Nerd Font) for the bar icons
+# a Nerd Font (JetBrainsMono Nerd Font) for the bar icons,
+# xdg-desktop-portal-termfilechooser (build from github.com/hunkyburrito/xdg-desktop-portal-termfilechooser with
+#   meson setup build --prefix=$HOME/.local; needs meson ninja-build scdoc libinih-dev libsystemd-dev pkg-config)

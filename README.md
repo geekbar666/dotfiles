@@ -17,6 +17,7 @@ sudo apt install $(grep -v '^#' packages.txt)   # plus the hand-installed tools 
 | `config/waybar/` | the bar: logo, app name, File/Edit/View/Window/Help, tray, Wi-Fi, Bluetooth, sound, battery, clock |
 | `config/mako`, `wob`, `fuzzel` | notifications, volume bar, launcher |
 | `config/foot`, `kitty`, `fish`, `starship.toml`, `yazi`, `ncspot` | terminal, shell, file manager, Spotify client |
+| `config/xdg-desktop-portal*` | yazi as the file picker for every app's Open/Save dialog (via xdg-desktop-portal-termfilechooser) |
 | `config/lite/` | System Preferences settings + keyboard shortcut cheat sheet |
 | `local/bin/ds` | desktop dispatcher (keybinds, popups, menus) |
 | `local/bin/*-tui`, `system-prefs` | black & white terminal popups: Wi-Fi, Bluetooth, sound, calendar, run box, menus, settings |
