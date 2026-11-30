@@ -1,5 +1,7 @@
 # ncspot: black & white like foot / yazi (2026-11-27)
 use_nerdfont = true
+# Library tabs without Browse (2026-11-30): song search is its own screen, F2 or Ctrl+F (type the name, Enter)
+library_tabs = ["tracks", "albums", "artists", "playlists", "podcasts"]
 [theme]
 background = "default"
 primary = "#e6e6e6"
@@ -19,3 +21,6 @@ statusbar_bg = "default"
 cmdline = "#e6e6e6"
 cmdline_bg = "default"
 search_match = "#ffffff"
+
+[keybindings]
+"Ctrl+f" = "focus search"
