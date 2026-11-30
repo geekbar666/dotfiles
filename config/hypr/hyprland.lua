@@ -9,7 +9,8 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 hl.on("hyprland.start", function()
     -- hyprlock is the login screen: SDDM auto-logs in, then this locks the session right away
     hl.exec_cmd("ds login-lock")
-    hl.exec_cmd("sh ~/.local/bin/nm-applet-after-unlock")  -- waits for unlock so the keyring does not pop up
+    -- nm-applet removed 2026-11-29 (all Wi-Fi passwords stored in NetworkManager; bar menu = ds wifi). Undo: uncomment
+    -- hl.exec_cmd("sh ~/.local/bin/nm-applet-after-unlock")
     -- video wallpaper: 1080p30 H.264, hardware-decoded (VA-API), muted, looping.
     -- wallpaper-autopause pauses it while the visible workspace has a tiled window (floating-only keeps it playing)
     -- disabled: plain black background instead (see misc.background_color)
@@ -58,6 +59,10 @@ hl.config({
         background_color         = "rgb(000000)",
         disable_hyprland_logo    = true,
         disable_splash_rendering = true,
+    },
+    -- Xwayland off 2026-11-29 to save RAM: X11-only apps (Steam, Wine, Ghidra) won't open. Undo: enabled = true
+    xwayland = {
+        enabled = false,
     },
 })
 
