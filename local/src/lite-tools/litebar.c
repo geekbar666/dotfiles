@@ -268,19 +268,19 @@ static void draw(void) {
     const char *logo = "";
     w = 12 + text_w(logo) + 12;
     add_area(x, x + w, A_LOGO, 0);
-    if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_HOVER);
-    text(img, x + 12, logo, C_FG); x += w;
+    if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_FG);
+    text(img, x + 12, logo, hover == nareas - 1 ? 0 : C_FG); x += w;
     if (*appname) {
         w = 4 + text_w(appname) + 10;
         add_area(x, x + w, A_APP, 0);
-        if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_HOVER);
-        text(img, x + 4, appname, C_FG); x += w;
+        if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_FG);
+        text(img, x + 4, appname, hover == nareas - 1 ? 0 : C_FG); x += w;
     }
     for (int i = 0; i < 5; i++) {
         w = 8 + text_w(M_LABEL[i]) + 8;
         add_area(x, x + w, A_FILE + i, 0);
-        if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_HOVER);
-        text(img, x + 8, M_LABEL[i], C_FG); x += w;
+        if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_FG);
+        text(img, x + 8, M_LABEL[i], hover == nareas - 1 ? 0 : C_FG); x += w;
     }
 
     /* right, from the edge inwards */
@@ -1000,96 +1000,81 @@ static void fmt_dur(char *o, size_t n, double h) {
 }
 #define TIP_ROWS 12
 /* one panel line: label on the left (grey unless it's the title), value on the right; hl = char range shown inverted */
-typedef struct { char lab[64], val[64]; int hl0, hln, dim; } Row;
+/* hover panels look like the TUIs (2026-11-30): grey box frame on a character grid, title in the top border,
+ * a line or two inside, only what matters. hl = char range drawn inverted (today in the calendar). */
+typedef struct { char lab[64]; int hl0, hln, dim; } Row;
+static char tip_title[64];
 static int run_line(const char *cmd, char *out, size_t n) {   /* first line of a command's output */
     FILE *f = popen(cmd, "r"); if (!f) return 0;
     int ok = fgets(out, n, f) != NULL; pclose(f);
     if (ok) out[strcspn(out, "\n")] = 0;
     return ok && *out;
 }
-#define ROW(L, ...) do { if (r < TIP_ROWS) { rows[r] = (Row){ .hl0 = -1, .dim = 1 }; snprintf(rows[r].lab, 64, "%s", L); snprintf(rows[r].val, 64, __VA_ARGS__); r++; } } while (0)
-static int rows_battery(Row *rows) {   /* one line like waybar's "{capacity}%  ·  {timeTo}" */
+#define LINE(...) do { if (r < TIP_ROWS) { rows[r] = (Row){ .hl0 = -1 }; snprintf(rows[r].lab, 64, __VA_ARGS__); r++; } } while (0)
+static int rows_battery(Row *rows) {
     int r = 0;
     bat_update();
+    snprintf(tip_title, sizeof tip_title, "Battery");
     long long en = sys_ll("energy_now"), ef = sys_ll("energy_full"), pw = sys_ll("power_now");
-    if (en < 0) {   /* charge_* batteries */
-        en = sys_ll("charge_now"); ef = sys_ll("charge_full"); pw = sys_ll("current_now");
-    }
+    if (en < 0) { en = sys_ll("charge_now"); ef = sys_ll("charge_full"); pw = sys_ll("current_now"); }
     if (pw < 0) pw = -pw;
     int chg = !strcmp(bat_status, "Charging"), dis = !strcmp(bat_status, "Discharging");
     char d[48] = "";
     if ((dis || chg) && pw > 0 && en >= 0) {
         double h = dis ? (double)en / pw : ef > en ? (double)(ef - en) / pw : 0;
-        if (h > 0 && h < 48) { fmt_dur(d, sizeof d, h); strcat(d, dis ? " left" : " until full"); }
+        char t[32];
+        if (h > 0 && h < 48) { fmt_dur(t, sizeof t, h); snprintf(d, sizeof d, dis ? "%s left" : "full in %s", t); }
     }
     if (!*d) snprintf(d, sizeof d, "%s", dis ? "calculating…" : chg ? "charging" : !strcmp(bat_status, "Full") ? "full" : "plugged in");
-    char line[64]; snprintf(line, sizeof line, "%d%%  ·  %s", bat_cap, d);
-    ROW(line, "%s", ""); rows[0].dim = 0;
+    LINE("%d%%  ·  %s", bat_cap, d);
     return r;
 }
-static void ipv4(char *out, size_t n, char *ifname, size_t in) {
-    struct ifaddrs *ifa, *a; *out = 0; *ifname = 0;
-    if (getifaddrs(&ifa) < 0) return;
-    for (a = ifa; a; a = a->ifa_next)
-        if (a->ifa_addr && a->ifa_addr->sa_family == AF_INET && !(a->ifa_flags & IFF_LOOPBACK) && (a->ifa_flags & IFF_UP)) {
-            inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, out, n);
-            snprintf(ifname, in, "%s", a->ifa_name); break;
-        }
-    freeifaddrs(ifa);
-}
 static int rows_net(Row *rows) {
-    int r = 0; char line[256], ip[64], ifn[32];
-    if (net == NET_OFF) { ROW("Wi-Fi", "Off"); return r; }
-    if (net == NET_DOWN) { ROW("Network", "Not connected"); return r; }
+    int r = 0; char line[256];
+    snprintf(tip_title, sizeof tip_title, net == NET_ETH ? "Ethernet" : "Wi-Fi");
+    if (net == NET_OFF) { LINE("off"); return r; }
+    if (net == NET_DOWN) { LINE("not connected"); return r; }
     if (net == NET_WIFI && run_line("nmcli -t -f IN-USE,SSID,SIGNAL dev wifi list --rescan no 2>/dev/null | grep '^\\*' | head -1", line, sizeof line)) {
         char *ssid = line + 2, *sig = strrchr(line, ':');
-        if (sig) *sig++ = 0;
-        ROW("Wi-Fi", "%s", ssid);
-        if (sig) ROW("Signal", "%s%%", sig);
-    } else ROW(net == NET_ETH ? "Ethernet" : "Network", "Connected");
-    ipv4(ip, sizeof ip, ifn, sizeof ifn);
-    if (*ip) { ROW("IP address", "%s", ip); ROW("Interface", "%s", ifn); }
+        if (sig) { *sig++ = 0; LINE("%s  ·  %s%%", ssid, sig); } else LINE("%s", ssid);
+    } else LINE("connected");
     return r;
 }
 static int rows_bt(Row *rows) {
     int r = 0;
-    if (bt == BT_NONE) { ROW("Bluetooth", "No adapter"); return r; }
-    if (bt == BT_OFF) { ROW("Bluetooth", "Off"); return r; }
-    ROW("Bluetooth", "On");
+    snprintf(tip_title, sizeof tip_title, "Bluetooth");
+    if (bt == BT_NONE) { LINE("no adapter"); return r; }
+    if (bt == BT_OFF) { LINE("off"); return r; }
     FILE *f = popen("bluetoothctl devices Connected 2>/dev/null", "r");
-    int any = 0; char line[256];
-    while (f && fgets(line, sizeof line, f)) {   /* "Device AA:BB:.. Name" */
+    char line[256];
+    while (f && fgets(line, sizeof line, f)) {   /* "Device AA:BB:CC:DD:EE:FF Name" */
         line[strcspn(line, "\n")] = 0;
-        if (strncmp(line, "Device ", 7) || strlen(line) < 25) continue;
-        ROW("Connected", "%s", line + 25); any = 1;
+        if (!strncmp(line, "Device ", 7) && strlen(line) > 25) LINE("%s", line + 25);
     }
     if (f) pclose(f);
-    if (!any) ROW("Connected", "No devices");
+    if (!r) LINE("on, nothing connected");
     return r;
 }
 static int rows_vol(Row *rows) {
     int r = 0;
-    ROW("Sound", "%s", muted ? "Muted" : "On");
-    if (vol >= 0) ROW("Volume", "%d%%", vol);
-    if (*sink_desc) ROW("Output", "%.40s", sink_desc);
+    snprintf(tip_title, sizeof tip_title, "Sound");
+    if (muted) LINE("muted"); else if (vol >= 0) LINE("%d%%", vol);
     return r;
 }
-static int rows_clock(Row *rows) {   /* month calendar, Sunday first; today drawn inverted */
+static int rows_clock(Row *rows) {   /* month calendar, Sunday first; today inverted */
     int r = 0;
     time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
-    char title[64]; strftime(title, sizeof title, "%B %Y", &tm);
-    ROW(title, "%s", ""); rows[r - 1].dim = 0;
-    ROW("Su Mo Tu We Th Fr Sa", "%s", "");
+    strftime(tip_title, sizeof tip_title, "%B %Y", &tm);
+    LINE("Su Mo Tu We Th Fr Sa"); rows[r - 1].dim = 1;
     struct tm f = tm; f.tm_mday = 1; mktime(&f);
     struct tm l = tm; l.tm_mon++; l.tm_mday = 0; mktime(&l);   /* day 0 of next month = last day */
-    char wk[64] = ""; int col = f.tm_wday, len = 0;
+    char wk[64] = ""; int col = f.tm_wday, len = 0, hl = -1;
     for (int c = 0; c < col; c++) len += snprintf(wk + len, sizeof wk - len, "   ");
-    int hl = -1;
     for (int d = 1; d <= l.tm_mday; d++) {
         if (d == tm.tm_mday) hl = len;
         len += snprintf(wk + len, sizeof wk - len, "%2d%s", d, col == 6 ? "" : " ");
         if (++col == 7 || d == l.tm_mday) {
-            ROW(wk, "%s", ""); rows[r - 1].dim = 0;
+            LINE("%s", wk);
             if (hl >= 0) { rows[r - 1].hl0 = hl; rows[r - 1].hln = 2; }
             col = 0; len = 0; wk[0] = 0; hl = -1;
         }
@@ -1098,11 +1083,11 @@ static int rows_clock(Row *rows) {   /* month calendar, Sunday first; today draw
 }
 static int rows_tray(Row *rows, int idx) {
     int r = 0;
+    tip_title[0] = 0;
     if (idx < 0 || idx >= nitems || !userbus) return 0;
     Item *it = items[idx]; char *title = NULL;
     sd_bus_get_property_string(userbus, it->bus, it->path, "org.kde.StatusNotifierItem", "Title", NULL, &title);
-    ROW(title && *title ? title : it->id && *it->id ? it->id : "App", "%s", "");
-    rows[r - 1].dim = 0;
+    LINE("%s", title && *title ? title : it->id && *it->id ? it->id : "App");
     free(title);
     return r;
 }
@@ -1118,6 +1103,7 @@ static int tip_rows(Row *rows) {
     }
     return 0;
 }
+static int u8cols(const char *s) { int n = 0; for (; *s; s++) if (((unsigned char)*s & 0xC0) != 0x80) n++; return n; }
 static void tip_hide(void);
 static void tip_free_buf(void) {
     if (tip_wb) { wl_buffer_destroy(tip_wb); munmap(tip_data, tip_size); tip_wb = NULL; }
@@ -1130,16 +1116,16 @@ static void tip_draw(void) {
     Row rows[TIP_ROWS];
     int n = tip_rows(rows);
     if (!n) { tip_hide(); return; }
-    int lw = 0, vw = 0, sep = n > 1;
-    for (int i = 0; i < n; i++) { int a = text_w(rows[i].lab), b = text_w(rows[i].val); if (a > lw) lw = a; if (b > vw) vw = b; }
-    int pad = 12, lh = font->height + 6, w = pad + lw + (vw ? 28 + vw : 0) + pad, h = pad - 3 + n * lh + (sep ? 4 : 0) + pad - 3;
-    int cw = text_w("0");   /* monospace cell width, for the highlighted calendar day */
+    /* character grid like foot: │ + space + text + space + │ */
+    int cw = text_w("0"), lh = font->height + 4, cols = u8cols(tip_title) + 6;
+    for (int i = 0; i < n; i++) { int c = u8cols(rows[i].lab) + 4; if (c > cols) cols = c; }
+    int w = cols * cw, h = (n + 2) * lh;
     int left = (tip_x0 + tip_x1) / 2 - w / 2;
-    if (left + w > bar_w - 4) left = bar_w - 4 - w;
-    if (left < 4) left = 4;
+    if (left + w > bar_w) left = bar_w - w;
+    if (left < 0) left = 0;
     if (w != tip_w || h != tip_h) {   /* new size: ask for it, draw after the compositor's configure */
         zwlr_layer_surface_v1_set_size(tip_ls, w, h);
-        zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H + 4, 0, 0, left);
+        zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, left);
         tip_w = w; tip_h = h; tip_configured = 0;
         wl_surface_commit(tip_surf);
         return;
@@ -1154,23 +1140,28 @@ static void tip_draw(void) {
     wl_shm_pool_destroy(pool); close(fd);
     wl_buffer_add_listener(tip_wb, &tip_buf_lis, NULL);
     pixman_image_t *img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, tip_data, stride);
-    fill(img, 0, 0, w, h, 0x4d4d4d);          /* 1 px frame, like waybar's tooltip */
-    fill(img, 1, 1, w - 2, h - 2, 0x000000);
-    int y = pad - 3;
+    fill(img, 0, 0, w, h, 0x000000);
+    /* box frame through the middle of the edge cells, like ┌─┐ │ └─┘ in foot */
+    int fx0 = cw / 2, fx1 = w - cw / 2 - 1, fy0 = lh / 2, fy1 = h - lh / 2 - 1;
+    fill(img, fx0, fy0, fx1 - fx0 + 1, 1, C_DIM); fill(img, fx0, fy1, fx1 - fx0 + 1, 1, C_DIM);
+    fill(img, fx0, fy0, 1, fy1 - fy0 + 1, C_DIM); fill(img, fx1, fy0, 1, fy1 - fy0 + 1, C_DIM);
+    int tb = (lh + font->ascent - font->descent + 1) / 2;   /* baseline inside a row */
+    if (*tip_title) {   /* " Title " over the top border, from column 1 */
+        char t[80]; snprintf(t, sizeof t, " %s ", tip_title);
+        fill(img, cw, 0, text_w(t), lh, 0x000000);
+        text_at(img, cw, tb, t, C_FG);
+    }
     for (int i = 0; i < n; i++) {
-        int base = y + (lh + font->ascent - font->descent + 1) / 2;
-        if (rows[i].hl0 >= 0) fill(img, pad + rows[i].hl0 * cw - 2, y + 2, rows[i].hln * cw + 4, lh - 4, C_FG);
-        text_at(img, pad, base, rows[i].lab, i && rows[i].dim ? C_DIM : C_FG);
-        if (rows[i].hl0 >= 0) {   /* redraw the highlighted chars in black on the white block */
+        int y = (i + 1) * lh, base = y + tb, x = 2 * cw;
+        if (rows[i].hl0 >= 0) fill(img, x + rows[i].hl0 * cw, y, rows[i].hln * cw, lh, C_FG);
+        text_at(img, x, base, rows[i].lab, rows[i].dim ? C_DIM : C_FG);
+        if (rows[i].hl0 >= 0) {   /* the highlighted chars in black on the white block */
             char tmp[64]; snprintf(tmp, sizeof tmp, "%.*s", rows[i].hln, rows[i].lab + rows[i].hl0);
-            text_at(img, pad + rows[i].hl0 * cw, base, tmp, 0x000000);
+            text_at(img, x + rows[i].hl0 * cw, base, tmp, 0x000000);
         }
-        if (*rows[i].val) text_at(img, w - pad - text_w(rows[i].val), base, rows[i].val, C_FG);
-        y += lh;
-        if (i == 0 && sep) { fill(img, pad, y + 1, w - 2 * pad, 1, 0x262626); y += 4; }   /* line under the title row */
     }
     pixman_image_unref(img);
-    zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H + 4, 0, 0, left);
+    zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, left);
     wl_surface_attach(tip_surf, tip_wb, 0, 0);
     wl_surface_damage_buffer(tip_surf, 0, 0, w, h);
     wl_surface_commit(tip_surf);

@@ -1,6 +1,7 @@
 /* dsh: fast Hyprland helper for ds (2026-11-29). Replaces the python3 + hyprctl calls in ds and ds-popup-watch.
  *   dsh popup SIZE CMD...   open CMD in a black & white foot popup under the click (env POPUP_NAME, POPUP_GAP, DS_CURSOR)
  *   dsh watch TITLE         close that popup when another window gets focus (what ds-popup-watch did)
+ *   dsh slideup TITLE       slide that popup up behind the bar (its close animation; the TUIs call it as they quit)
  *   dsh cursor              print "x,y"
  *   dsh activeclass         print the focused window's class */
 #include "lt.h"
@@ -56,6 +57,41 @@ static int bar_height(void) {
     return best;
 }
 
+/* close a popup by sliding it back up behind the bar (the reverse of its "slide top" open), then closing it
+ * (2026-11-30). Hyprland's own close animation doesn't play for these windows, so we move it off-screen first. */
+#define SLIDE_MS 230
+static int slide_up(const char *addr) {   /* returns 1 if the window was found and moved */
+    static Clients cs; get_clients(&cs);
+    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].addr, addr)) {
+        char *j = hypr("j/clients"), *p = strstr(j, addr), *at, *sz; int x = 0, y = 0, w = 0, h = 0;
+        if (p && (at = strstr(p, "\"at\":")) && (sz = strstr(p, "\"size\":"))) {
+            sscanf(at + 5, " [ %d , %d", &x, &y); sscanf(sz + 7, " [ %d , %d", &w, &h);
+            free(j);
+            hyprf("dispatch hl.dsp.window.move({ x = %d, y = %d, window = \"address:%s\" })", x, -h - 2, addr);
+            return 1;
+        }
+        free(j); return 0;
+    }
+    return 0;
+}
+static void close_popup(const char *addr, int wait) {
+    if (!wait) {   /* detached, so a new popup can open meanwhile */
+        pid_t pid = fork();
+        if (pid == 0) { setsid(); if (fork() == 0) { close_popup(addr, 1); _exit(0); } _exit(0); }
+        if (pid > 0) waitpid(pid, NULL, 0);
+        return;
+    }
+    if (slide_up(addr)) sleep_ms(SLIDE_MS);
+    hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", addr);
+}
+/* dsh slideup TITLE: our TUIs call this when they quit by themselves (lt.h), before the window goes */
+static int cmd_slideup(const char *title) {
+    static Clients cs; get_clients(&cs);
+    for (int i = 0; i < cs.n; i++)
+        if (!strcmp(cs.c[i].cls, "ds-popup") && !strcmp(cs.c[i].title, title)) { if (slide_up(cs.c[i].addr)) sleep_ms(SLIDE_MS); return 0; }
+    return 0;
+}
+
 static int cmd_popup(int argc, char **argv) {
     if (argc < 2) return 2;
     const char *size = argv[0];
@@ -66,7 +102,7 @@ static int cmd_popup(int argc, char **argv) {
     int same = 0, any = 0;
     for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup")) {
         any = 1;
-        hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", cs.c[i].addr);
+        close_popup(cs.c[i].addr, 0);
         if (!strcmp(cs.c[i].title, name)) same = 1;
     }
     if (any && same) return 0;
@@ -112,6 +148,7 @@ static int cmd_popup(int argc, char **argv) {
     int reveal = 0; for (int i = 0; lt[i]; i++) reveal |= !strcmp(base, lt[i]);
     char rv[64]; snapf(rv, sizeof rv, "LT_REVEAL=%s", size);
     (void)reveal; (void)rv;   /* reveal turned off 2026-11-29 (cut popups off); slide animation is back */
+    if (reveal) { setenv("LT_POPUP", name, 1); av[n++] = "-E"; }   /* slide up when it quits (lt.h); -E: footclient's env */
     for (int i = 1; i < argc && n < 250; i++) av[n++] = argv[i];
     av[n] = NULL;
     execvp(av[0], av);
@@ -141,13 +178,16 @@ static void follow(int on) {
 }
 static const char *short_addr(const char *a) { return starts(a, "0x") ? a + 2 : a; }
 static char my_addr[64];
+static const char *my_title;
 static void finish(int close_it) {
-    if (close_it) hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", my_addr);
+    if (close_it) close_popup(my_addr, 1);
     sleep_ms(100);
+    for (int t = 0; t < 8 && popups_open(); t++) sleep_ms(100);   /* a rolling-up popup takes ~0.2 s to go */
     if (!popups_open()) follow(1);
     exit(0);
 }
 static int cmd_watch(const char *title) {
+    my_title = title;
     const char *rt = getenv("XDG_RUNTIME_DIR");
     snapf(savef, sizeof savef, "%s/ds-popup-focus.json", rt ? rt : "/tmp");
     int ev = unix_connect(hypr_sock(".socket2.sock"));   /* connect first so no event is missed */
@@ -187,6 +227,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | cursor | activeclass\n", stderr); return 2; }
     if (!strcmp(argv[1], "popup")) return cmd_popup(argc - 2, argv + 2);
     if (!strcmp(argv[1], "watch") && argc > 2) return cmd_watch(argv[2]);
+    if (!strcmp(argv[1], "slideup") && argc > 2) return cmd_slideup(argv[2]);
     if (!strcmp(argv[1], "cursor")) { int x, y; unsetenv("DS_CURSOR"); cursorpos(&x, &y); printf("%d,%d\n", x, y); return 0; }
     if (!strcmp(argv[1], "activeclass")) {
         char *r = hypr("j/activewindow"), *p = strstr(r, "\"class\": \"");

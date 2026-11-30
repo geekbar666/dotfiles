@@ -286,6 +286,7 @@ static int tui_on, tui_mouse, cur_y = -1, cur_x = -1;
 static struct termios tio_orig;
 static volatile sig_atomic_t got_winch;
 static int reveal_pending;   /* see "popup reveal" below */
+static void tui_rollup(void);
 static int need_clear;
 static unsigned char inbuf[256]; static int inlen, inpos;   /* input read ahead */
 
@@ -359,6 +360,7 @@ static void tui_begin(int mouse) {
         signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGHUP, on_sig);
         signal(SIGPIPE, SIG_IGN);
         atexit(tui_end);
+        atexit(tui_rollup);   /* runs first (atexit is last-in, first-out) */
     }
     tui_size();
 }
@@ -424,6 +426,16 @@ static void flush(void) {
         reveal_pending = 0;
     }
     render(2 * H);   /* argument is in half-rows */
+}
+/* popup slide-up (2026-11-30): bar popups slide down when they open, so when one quits by itself (chosen item, Esc, q)
+ * it first asks dsh to slide its window back up behind the bar. Only inside a bar popup: dsh sets LT_POPUP=<title>
+ * (passed with footclient -E). Closing from outside (click elsewhere, the icon again) is done by dsh the same way. */
+static void tui_rollup(void) {
+    static int done;
+    const char *pp = getenv("LT_POPUP");
+    if (done || !tui_on || !pp || !*pp) return;
+    done = 1;
+    int rc; free(RUN(0, 1000, &rc, "dsh", "slideup", (char *)pp));
 }
 /* frame on the window edge (grey), title at top-left (bold), hint at bottom-right (grey) */
 static void frame(const char *title, const char *hint) {
