@@ -4,8 +4,15 @@
 multiple="$1"; directory="$2"; save="$3"; path="$4"; out="$5"; debug="$6"
 [ "$debug" = 1 ] && set -x
 yazi="$HOME/.local/bin/yazi"
-term() {  # floating foot window (Hyprland rule: class file-picker); fall back to plain foot if no foot server
-  /usr/bin/footclient --app-id=file-picker -W 120x32 "$@" 2>/dev/null || /usr/bin/foot --app-id=file-picker -W 120x32 "$@"
+term() {  # floating foot window (Hyprland rule: class file-picker); plain foot only if no foot server socket
+  # (don't use `footclient || foot`: closing the window with Super+C makes footclient exit non-zero,
+  #  which used to open a second picker)
+  rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [ -S "$rt/foot.sock" ] || [ -S "$rt/foot-${WAYLAND_DISPLAY:-wayland-0}.sock" ]; then
+    /usr/bin/footclient --app-id=file-picker -W 120x32 "$@"
+  else
+    /usr/bin/foot --app-id=file-picker -W 120x32 "$@"
+  fi
 }
 if [ "$directory" = 1 ]; then
   term "$yazi" --chooser-file="$out" --cwd-file="$out.1" "$path"
