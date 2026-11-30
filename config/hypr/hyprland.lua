@@ -139,5 +139,5 @@ end)
 -- hl.layer_rule({ name = "lite-mako",   match = { namespace = "notifications" }, blur = true, ignore_alpha = 0.1 })
 -- hl.layer_rule({ name = "lite-fuzzel", match = { namespace = "launcher" },      blur = true, ignore_alpha = 0.1 })
 -- hl.layer_rule({ name = "lite-wob",    match = { namespace = "wob" },           blur = true, ignore_alpha = 0.1 })
-hl.window_rule({ name = "lite-popup", match = { class = "^ds-popup$" }, float = true, animation = "slide top" })   -- size from foot -W; position set per click by `ds` (rule "ds-popup-pos")
+hl.window_rule({ name = "lite-popup", match = { class = "^ds-popup$" }, float = true, no_anim = true, border_size = 0 })   -- size from foot -W; position set per click by `ds` (rule "ds-popup-pos"); the popups unroll downwards themselves (lite-tools "popup reveal"; was animation = "slide top")
 hl.window_rule({ name = "file-picker", match = { class = "^file-picker$" }, float = true })   -- yazi as a file picker (telegram-tui's + button); size from foot -W

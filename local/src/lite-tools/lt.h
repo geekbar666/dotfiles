@@ -285,6 +285,8 @@ static Cell *scr;
 static int tui_on, tui_mouse, cur_y = -1, cur_x = -1;
 static struct termios tio_orig;
 static volatile sig_atomic_t got_winch;
+static int reveal_pending;   /* see "popup reveal" below */
+static unsigned char inbuf[256]; static int inlen, inpos;   /* input read ahead */
 
 enum { K_NONE = -1, K_ESC = 27, K_ENTER = 13, K_TAB = 9, K_BS = 127,
        K_UP = 0x110000, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_DEL, K_PGUP, K_PGDN, K_MOUSE, K_RESIZE, K_JOB };
@@ -319,6 +321,26 @@ static void tui_begin(int mouse) {
     wrs("\033[?1049h\033[?25l\033[H\033[2J");
     if (mouse == 1) wrs("\033[?1000h\033[?1006h");
     if (mouse == 2) wrs("\033[?1000h\033[?1003h\033[?1006h");
+    const char *rv = getenv("LT_REVEAL");
+    if (rv) {   /* foot starts at 80x24 and resizes to the popup size a moment later: wait for it */
+        int c = 0, r = 0; sscanf(rv, "%dx%d", &c, &r);
+        tui_size();
+        for (int i = 0; i < 60 && (W != c || H != r); i++) { sleep_ms(5); tui_size(); }
+        /* then wait until the window is on screen: it gets focus when it maps (focus report ESC [ I), max 400 ms */
+        wrs("\033[?1004h");
+        long long dl = now_ms() + 400; unsigned char got[sizeof inbuf]; int ng = 0; char *f = NULL;
+        while (!f && now_ms() < dl && ng < (int)sizeof got - 1) {
+            struct pollfd pf = { 0, POLLIN, 0 };
+            if (poll(&pf, 1, (int)(dl - now_ms())) <= 0) break;
+            ssize_t k = read(0, got + ng, sizeof got - 1 - ng); if (k <= 0) break;
+            ng += k; got[ng] = 0; f = memmem(got, ng, "\033[I", 3);
+        }
+        wrs("\033[?1004l");
+        if (f) { memmove(f, f + 3, ng - (f - (char *)got) - 3); ng -= 3; }   /* keep anything typed meanwhile */
+        memcpy(inbuf, got, ng); inlen = ng; inpos = 0;
+        tui_size();
+        reveal_pending = 1; unsetenv("LT_REVEAL");   /* programs we start (wifi-tui from prefs) don't reveal again */
+    }
     if (!sigs_set) {
         sigs_set = 1;
         struct sigaction sa = {0}; sa.sa_handler = on_winch; sigaction(SIGWINCH, &sa, NULL);   /* no SA_RESTART: poll wakes up */
@@ -340,12 +362,20 @@ static void putn(int y, int x, const char *s, int a, int w) {
 }
 static void put(int y, int x, const char *s, int a) { putn(y, x, s, a, -1); }
 static void cursor(int y, int x) { cur_y = y; cur_x = x; }
-static void flush(void) {
-    Str b = {0};
+/* popup reveal (2026-11-29): dsh starts our popups in a fully transparent foot (colors.alpha=0) with LT_REVEAL=COLSxROWS.
+ * The first frame then unrolls top to bottom (rows painted solid black, the rest still see-through), and after that
+ * foot's background is switched back to opaque (OSC 11 with alpha), so the popup looks like it expands downwards. */
+
+static void render(int halves) {   /* halves = revealed half-rows (2*H = everything) */
+    Str b = {0}; int nvis = halves / 2;
     sputs(&b, "\033[?2026h");
-    int last = -1;
     for (int y = 0; y < H; y++) {
         sprintf_(&b, "\033[%d;1H", y + 1);
+        if (y == nvis && halves % 2) {   /* the leading edge: top half black (▀), bottom half still see-through */
+            sputs(&b, "\033[0;38;2;0;0;0m"); rep(&b, "▀", W); continue;
+        }
+        if (y >= nvis) { sputs(&b, "\033[0m\033[2K"); continue; }   /* not revealed yet: transparent */
+        int last = -1;
         for (int x = 0; x < W; x++) {
             Cell *c = &scr[y * W + x];
             if (c->a != last) {
@@ -353,16 +383,34 @@ static void flush(void) {
                 if (c->a & A_BOLD) sputs(&b, ";1");
                 if (c->a & A_REV) sputs(&b, ";7");
                 if (c->a & A_GREY) sputs(&b, ";38;5;244");
+                if (reveal_pending) sputs(&b, ";48;2;0;0;0");   /* solid black while the window is see-through */
                 sputs(&b, "m"); last = c->a;
             }
             sputs(&b, c->ch);
         }
     }
     sputs(&b, "\033[0m");
-    if (cur_y >= 0) sprintf_(&b, "\033[%d;%dH\033[?25h", cur_y + 1, cur_x + 1);
+    if (cur_y >= 0 && halves >= 2 * H) sprintf_(&b, "\033[%d;%dH\033[?25h", cur_y + 1, cur_x + 1);
     else sputs(&b, "\033[?25l");
     sputs(&b, "\033[?2026l");
     wr(b.s, b.n); free(b.s);
+}
+static void flush(void) {
+    if (reveal_pending) {
+        const int dur = 220;   /* ms */
+        long long t0 = now_ms();
+        for (;;) {
+            double p = (now_ms() - t0) / (double)dur; if (p > 1) p = 1;
+            double e = p < 0.5 ? 2 * p * p : 1 - 2 * (1 - p) * (1 - p);   /* ease-in-out: no sudden jump at the start */
+            int n = (int)(e * 2 * H + 0.999);
+            render(n);
+            if (p >= 1) break;
+            sleep_ms(8);
+        }
+        wrs("\033]11;[100]#000000\033\\");   /* back to an opaque background */
+        reveal_pending = 0;
+    }
+    render(H);
 }
 /* frame on the window edge (grey), title at top-left (bold), hint at bottom-right (grey) */
 static void frame(const char *title, const char *hint) {
@@ -376,7 +424,7 @@ static void frame(const char *title, const char *hint) {
 }
 
 /* read one input byte with timeout (ms, -1 = forever); returns -1 on timeout, -2 on interrupt/job */
-static unsigned char inbuf[256]; static int inlen, inpos;
+
 static int rd(int timeout) {
     if (inpos < inlen) return inbuf[inpos++];
     struct pollfd pf[1 + MAXJOBS]; int n = 0;
