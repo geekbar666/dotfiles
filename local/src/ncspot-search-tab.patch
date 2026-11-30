@@ -57,16 +57,21 @@ index f1f08ae..8b64153 100644
          }
  
 diff --git a/src/ui/search.rs b/src/ui/search.rs
-index 8f8c53b..6de542c 100644
+index 8f8c53b..5475dc5 100644
 --- a/src/ui/search.rs
 +++ b/src/ui/search.rs
-@@ -32,12 +32,18 @@ use rspotify::model::search::SearchResult;
+@@ -32,12 +32,23 @@ use rspotify::model::search::SearchResult;
  pub struct SearchView {
      edit: NamedView<EditView>,
      edit_focused: bool,
 +    edit_id: &'static str,
++    empty: bool,   // local patch: show a grey hint while nothing is typed
  }
  
++/// local patch (2026-11-30): look like the lite TUIs: "󰍉" + input on black, grey line under it, grey hint
++const PROMPT: &str = " 󰍉  ";
++const PROMPT_W: usize = 4;
++
  pub const EDIT_ID: &str = "search_edit";
  
  impl SearchView {
@@ -79,17 +84,20 @@ index 8f8c53b..6de542c 100644
          let searchfield = EditView::new()
              .on_submit(move |s, input| {
                  if !input.is_empty() {
-@@ -50,17 +56,18 @@ impl SearchView {
+@@ -50,33 +61,51 @@ impl SearchView {
                      s.call_on_name("main", move |v: &mut Layout| v.push_view(Box::new(results)));
                  }
              })
 -            .with_name(EDIT_ID);
++            .filler(" ")
++            .style(cursive::style::PaletteStyle::Primary)
 +            .with_name(edit_id);
  
          Self {
              edit: searchfield,
              edit_focused: true,
 +            edit_id,
++            empty: true,
          }
      }
  
@@ -99,8 +107,54 @@ index 8f8c53b..6de542c 100644
 +            .call_on(&Selector::Name(self.edit_id), |v: &mut EditView| {
                  v.set_content("");
              });
++        self.empty = true;
      }
-@@ -100,7 +107,7 @@ impl View for SearchView {
+ }
+ 
+ impl View for SearchView {
+     fn draw(&self, printer: &Printer<'_, '_>) {
+-        let printer = &printer
+-            .offset((0, 0))
+-            .cropped((printer.size.x, 1))
++        use cursive::theme::ColorStyle;
++        printer.with_color(ColorStyle::secondary(), |p| {
++            p.print((0, 0), PROMPT);
++            if p.size.y > 1 {
++                p.print_hline((0, 1), p.size.x, "─");
++            }
++        });
++        let w = printer.size.x.saturating_sub(PROMPT_W);
++        let ep = printer
++            .offset((PROMPT_W, 0))
++            .cropped((w, 1))
+             .focused(self.edit_focused);
+-        self.edit.draw(printer);
++        self.edit.draw(&ep);
++        if self.empty {
++            printer.with_color(ColorStyle::secondary(), |p| {
++                p.print((PROMPT_W + 1, 0), "type a song, artist or album, then Enter");
++            });
++        }
+     }
+ 
+     fn layout(&mut self, size: Vec2) {
+-        self.edit.layout(Vec2::new(size.x, 1));
++        self.edit.layout(Vec2::new(size.x.saturating_sub(PROMPT_W), 1));
+     }
+ 
+     fn on_event(&mut self, event: Event) -> EventResult {
+@@ -88,7 +117,9 @@ impl View for SearchView {
+         }
+ 
+         if self.edit_focused {
+-            self.edit.on_event(event)
++            let r = self.edit.on_event(event);
++            self.empty = self.edit.get_mut().get_content().is_empty();
++            r
+         } else {
+             EventResult::Ignored
+         }
+@@ -100,7 +131,7 @@ impl View for SearchView {
  
      fn focus_view(&mut self, selector: &Selector<'_>) -> Result<EventResult, ViewNotFound> {
          if let Selector::Name(s) = selector {
