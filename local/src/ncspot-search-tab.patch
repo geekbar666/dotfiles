@@ -1,0 +1,111 @@
+diff --git a/src/application.rs b/src/application.rs
+index 71b76c3..a6cbce8 100644
+--- a/src/application.rs
++++ b/src/application.rs
+@@ -195,7 +195,7 @@ impl Application {
+         let search =
+             ui::search::SearchView::new(event_manager.clone(), queue.clone(), library.clone());
+ 
+-        let libraryview = ui::library::LibraryView::new(queue.clone(), library.clone());
++        let libraryview = ui::library::LibraryView::new(event_manager.clone(), queue.clone(), library.clone());
+ 
+         let queueview = ui::queue::QueueView::new(queue.clone(), library.clone());
+ 
+diff --git a/src/config.rs b/src/config.rs
+index cdc96c0..364161b 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -36,6 +36,7 @@ pub enum LibraryTab {
+     Playlists,
+     Podcasts,
+     Browse,
++    Search,   // local patch (2026-11-30): a search box as a Library tab
+ }
+ 
+ /// The format used to represent tracks in a list.
+diff --git a/src/ui/library.rs b/src/ui/library.rs
+index f1f08ae..8b64153 100644
+--- a/src/ui/library.rs
++++ b/src/ui/library.rs
+@@ -7,6 +7,8 @@ use strum::IntoEnumIterator;
+ use crate::command::Command;
+ use crate::commands::CommandResult;
+ use crate::config::LibraryTab;
++use crate::events::EventManager;
++use crate::ui::search::SearchView;
+ use crate::library::Library;
+ use crate::queue::Queue;
+ use crate::traits::ViewExt;
+@@ -21,7 +23,7 @@ pub struct LibraryView {
+ }
+ 
+ impl LibraryView {
+-    pub fn new(queue: Arc<Queue>, library: Arc<Library>) -> Self {
++    pub fn new(events: EventManager, queue: Arc<Queue>, library: Arc<Library>) -> Self {
+         let mut tabview = TabbedView::new();
+         let selected_tabs = library
+             .cfg
+@@ -55,6 +57,10 @@ impl LibraryView {
+                 LibraryTab::Browse => {
+                     tabview.add_tab("Browse", BrowseView::new(queue.clone(), library.clone()))
+                 }
++                LibraryTab::Search => tabview.add_tab(
++                    "Search",
++                    SearchView::new_named(events.clone(), queue.clone(), library.clone(), "library_search_edit"),
++                ),
+             }
+         }
+ 
+diff --git a/src/ui/search.rs b/src/ui/search.rs
+index 8f8c53b..6de542c 100644
+--- a/src/ui/search.rs
++++ b/src/ui/search.rs
+@@ -32,12 +32,18 @@ use rspotify::model::search::SearchResult;
+ pub struct SearchView {
+     edit: NamedView<EditView>,
+     edit_focused: bool,
++    edit_id: &'static str,
+ }
+ 
+ pub const EDIT_ID: &str = "search_edit";
+ 
+ impl SearchView {
+     pub fn new(events: EventManager, queue: Arc<Queue>, library: Arc<Library>) -> Self {
++        Self::new_named(events, queue, library, EDIT_ID)
++    }
++
++    /// local patch: a second search box (the Library's "Search" tab) needs its own view name
++    pub fn new_named(events: EventManager, queue: Arc<Queue>, library: Arc<Library>, edit_id: &'static str) -> Self {
+         let searchfield = EditView::new()
+             .on_submit(move |s, input| {
+                 if !input.is_empty() {
+@@ -50,17 +56,18 @@ impl SearchView {
+                     s.call_on_name("main", move |v: &mut Layout| v.push_view(Box::new(results)));
+                 }
+             })
+-            .with_name(EDIT_ID);
++            .with_name(edit_id);
+ 
+         Self {
+             edit: searchfield,
+             edit_focused: true,
++            edit_id,
+         }
+     }
+ 
+     pub fn clear(&mut self) {
+         self.edit
+-            .call_on(&Selector::Name(EDIT_ID), |v: &mut EditView| {
++            .call_on(&Selector::Name(self.edit_id), |v: &mut EditView| {
+                 v.set_content("");
+             });
+     }
+@@ -100,7 +107,7 @@ impl View for SearchView {
+ 
+     fn focus_view(&mut self, selector: &Selector<'_>) -> Result<EventResult, ViewNotFound> {
+         if let Selector::Name(s) = selector {
+-            self.edit_focused = s == &"search_edit";
++            self.edit_focused = s == &self.edit_id;
+             Ok(EventResult::Consumed(None))
+         } else {
+             Err(ViewNotFound)

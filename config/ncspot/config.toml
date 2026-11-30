@@ -1,7 +1,7 @@
 # ncspot: black & white like foot / yazi (2026-11-27)
 use_nerdfont = true
-# Library tabs without Browse (2026-11-30): song search is its own screen, F2 or Ctrl+F (type the name, Enter)
-library_tabs = ["tracks", "albums", "artists", "playlists", "podcasts"]
+# Library tabs (2026-11-30): no Browse/Podcasts; "search" = a search tab (local ncspot patch, ~/.local/src/ncspot), also F2 / Ctrl+F
+library_tabs = ["tracks", "albums", "artists", "playlists", "search"]
 [theme]
 background = "default"
 primary = "#e6e6e6"
