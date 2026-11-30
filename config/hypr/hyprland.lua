@@ -14,8 +14,8 @@ hl.on("hyprland.start", function()
     -- video wallpaper: 1080p30 H.264, hardware-decoded (VA-API), muted, looping.
     -- wallpaper-autopause pauses it while the visible workspace has a tiled window (floating-only keeps it playing)
     -- disabled: plain black background instead (see misc.background_color)
-    -- hl.exec_cmd("mpvpaper -o 'no-audio loop hwdec=auto panscan=1.0 input-ipc-server=$XDG_RUNTIME_DIR/mpvpaper.sock' '*' ~/Pictures/Wallpapers/spinning-apple/apple-1080p-h264.mp4")
-    -- hl.exec_cmd("~/.local/bin/wallpaper-autopause")
+    -- hl.exec_cmd("mpvpaper -o 'no-audio loop hwdec=auto panscan=1.0 input-ipc-server=/run/user/1000/mpvpaper.sock' '*' /home/ethan/Pictures/Wallpapers/spinning-apple/apple-1080p-h264.mp4")
+    -- hl.exec_cmd("/home/ethan/.local/bin/wallpaper-autopause")
 end)
 
 hl.config({
@@ -66,7 +66,7 @@ hl.config({
     },
 })
 
--- No zoom-in animation when the screen comes up at login (2026-11-30). Undo: delete this line
+-- No zoom-in animation when the screen comes up at login (2026-11-30). Undo: delete this line (backup hyprland.lua.bak-loginanim)
 hl.animation({ leaf = "monitorAdded", enabled = false })
 
 hl.bind(mainMod .. " + Q", hl.dsp.exec_cmd(terminal))
@@ -145,6 +145,7 @@ end)
 hl.window_rule({ name = "lite-popup", match = { class = "^ds-popup$" }, float = true, animation = "slide top" })   -- size from foot -W; position set per click by `ds` (rule "ds-popup-pos")
 hl.window_rule({ name = "run-popup", match = { class = "^ds-popup$", title = "^ds:run-tui$" }, animation = "popin 85%" })   -- Super+R Run box opens in the middle: pop in from the centre instead of sliding from the top (2026-11-30)
 hl.window_rule({ name = "file-picker", match = { class = "^file-picker$" }, float = true })   -- yazi as a file picker (telegram-tui's + button); size from foot -W
+hl.window_rule({ name = "colour-picker", match = { class = "^(zenity|org.gnome.Zenity)$" }, float = true })   -- lite-theme pick (System Preferences › Appearance), 2026-11-30
 
 -- Lid closed = screen off, opened = on (2026-11-30). Normally the laptop suspends anyway; when litebar keeps it
 -- awake (Spotify on Bluetooth headphones) this makes sure the screen still turns off. Undo: delete these two lines.

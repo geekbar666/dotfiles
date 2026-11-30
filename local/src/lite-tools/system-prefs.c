@@ -162,9 +162,10 @@ typedef struct Item {
 typedef struct { const char *name; Item *it; int n; } Section;
 static Section S[16]; static int NS;
 
-enum { G_NONE, G_WIFION, G_WIFINAME, G_BTON, G_VOL, G_MUTE, G_BRIGHT, G_POWER, G_WALL, G_EE, G_DND };
+enum { G_NONE, G_WIFION, G_WIFINAME, G_BTON, G_VOL, G_MUTE, G_BRIGHT, G_POWER, G_WALL, G_EE, G_DND, G_TEXT };
 enum { A_NONE, A_LOCK, A_SLEEP, A_LOGOUT, A_RESTART, A_SHUTDOWN, A_WIFI_TUI, A_NMTUI, A_BT_TUI, A_SOUND_TUI, A_BARTOGGLE, A_CLEARNOTIF,
-       S_WIFI, S_BT, S_OUTVOL, S_OUTMUTE, S_INVOL, S_INMUTE, S_EE, S_BRIGHT, S_POWER, S_WALL, S_DND };
+       S_WIFI, S_BT, S_OUTVOL, S_OUTMUTE, S_INVOL, S_INMUTE, S_EE, S_BRIGHT, S_POWER, S_WALL, S_DND,
+       S_THEME, A_PICK_BG, A_PICK_FG, A_PICK_SOFT, A_PICK_DIM, A_PICK_LINE };
 
 static char **list_dir(const char *dir, const char *const exts[], int strip, int *n) {
     DIR *d = opendir(dir); *n = 0; if (!d) return NULL;
@@ -215,6 +216,14 @@ static void build(void) {
     static const char *const im[] = { "png", "jpg", "jpeg", "webp", "gif", NULL }; int nw = 0;
     Item wp = live("Wallpaper", T_ENUM, "awww query", G_WALL, S_WALL, "Pictures in ~/Pictures/Wallpapers."); wp.opts = list_dir(WALLS, im, 0, &nw); wp.nopts = nw;
     SEC("Wallpaper", wp);
+    /* Appearance (2026-11-30): lite-theme sets the colours of the terminal, bar, popups, launcher, OSD, lock screen, yazi */
+    char th_dir[1100]; snapf(th_dir, sizeof th_dir, "%s/.config/lite/themes", HOME_);
+    static const char *const thx[] = { "theme", NULL }; int nt = 0;
+    Item th = live("Theme", T_ENUM, "sed -n 's/^name=//p' ~/.config/lite/theme.conf", G_TEXT, S_THEME, "Colours of the terminal, top bar, popups, launcher, volume bar, lock screen and yazi."); th.opts = list_dir(th_dir, thx, 1, &nt); th.nopts = nt;
+#define PICK(lbl, role, id, d) ({ Item _i = act(lbl, id, d " Opens a colour picker; changing a colour switches to the Custom theme."); _i.get = "sed -n 's/^" role "=/#/p' ~/.config/lite/theme.conf"; _i.gid = G_TEXT; _i; })
+    SEC("Appearance", th, PICK("Background", "bg", A_PICK_BG, "The blacks."), PICK("Text", "fg", A_PICK_FG, "The whites: main text."),
+        PICK("Soft text", "soft", A_PICK_SOFT, "Secondary text."), PICK("Dim", "dim", A_PICK_DIM, "Frames, hints, greyed text."),
+        PICK("Lines", "line", A_PICK_LINE, "Borders and muted icons."));
     SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
@@ -248,6 +257,7 @@ static void parse(Item *it, char *o) {
         if (m) { m += 7; char *e = strchr(m, '\n'); if (e) *e = 0; char *b = strrchr(m, '/'); snapf(v.s, sizeof v.s, "%s", b ? b + 1 : m); } break; }
     case G_EE: snapf(v.s, sizeof v.s, "%s", t); break;
     case G_DND: v.n = strstr(t, "do-not-disturb") != NULL; break;
+    case G_TEXT: snapf(v.s, sizeof v.s, "%s", t); break;
     }
     it->v = v;
 }
@@ -313,6 +323,9 @@ static void do_set(Item *it, const Val *v) {
     case S_BRIGHT: snapf(a, sizeof a, "%d%%", (int)v->n); free(RUN(0, 5000, NULL, "brightnessctl", "-q", "set", a)); break;
     case S_POWER: free(RUN(0, 5000, NULL, "powerprofilesctl", "set", (char *)v->s)); break;
     case S_WALL: { char p[2048]; snapf(p, sizeof p, "%s/%s", WALLS, v->s); free(RUN(0, 10000, NULL, "awww", "img", p, "--transition-type", "fade", "--transition-duration", "0.7")); break; }
+    case S_THEME: free(RUN(0, 15000, NULL, "lite-theme", "set", (char *)v->s)); lt_theme_load();
+        for (int s2 = 0; s2 < NS; s2++) for (int i = 0; i < S[s2].n; i++) if (S[s2].it[i].gid == G_TEXT) S[s2].it[i].t = 0;   /* re-read the colours */
+        break;
     case S_DND: free(sh_out(v->n ? "mkdir -p ~/.local/state/lite; echo 1 > ~/.local/state/lite/dnd" : "rm -f ~/.local/state/lite/dnd", NULL)); free(RUN(0, 2000, NULL, "pkill", "-USR2", "-x", "litebar")); break;   /* litebar does DND (2026-11-30) */
     }
     /* show the new value now; re-read the real one shortly */
@@ -355,6 +368,11 @@ static void action(Item *it) {
     case A_SOUND_TUI: suspend_run((char *const[]){ "sound-tui", NULL }); break;
     case A_BARTOGGLE: BG("ds", "bar-toggle"); break;
     case A_CLEARNOTIF: BG("pkill", "--signal", "RTMIN+1", "-x", "litebar"); break;   /* dismiss all pop-ups */
+    case A_PICK_BG: BG("lite-theme", "pick", "bg"); break;
+    case A_PICK_FG: BG("lite-theme", "pick", "fg"); break;
+    case A_PICK_SOFT: BG("lite-theme", "pick", "soft"); break;
+    case A_PICK_DIM: BG("lite-theme", "pick", "dim"); break;
+    case A_PICK_LINE: BG("lite-theme", "pick", "line"); break;
     }
 }
 
@@ -383,7 +401,8 @@ static int item_rows(int si) {
     for (int i = 0; i < S[si].n; i++) {
         Item *it = &S[si].it[i]; Val v;
         snapf(rows[i].txt, 300, "%s", it->label); rows[i].a = 0;
-        if (it->type == T_ACTION) snapf(rows[i].right, 300, "↗");
+        if (it->type == T_ACTION && !it->get) snapf(rows[i].right, 300, "↗");
+        else if (it->type == T_ACTION) { if (value_of(it, &v)) snapf(rows[i].right, 300, "%s", v.s); else snapf(rows[i].right, 300, "…"); }
         else if (value_of(it, &v)) fmt(it, &v, rows[i].right, 300);
         else snapf(rows[i].right, 300, "…");
     }
@@ -533,6 +552,7 @@ static void draw_help(void) {
 }
 static void draw(void) {
     clr(); lt_ov = NULL;
+    lt_theme_load();   /* the theme may change while we're open (colour picker, Theme item) */
     if (H < 10 || W < 50) { put(0, 0, "window too small", 0); flush(); return; }
     frame(NULL, NULL);
     const char *hint = " h/l move  ⏎ pick  ~ help  q quit ";

@@ -9,7 +9,7 @@ term() {  # floating foot window (Hyprland rule: class file-picker); plain foot 
   #  which used to open a second picker)
   rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
   if [ -S "$rt/foot.sock" ] || [ -S "$rt/foot-${WAYLAND_DISPLAY:-wayland-0}.sock" ]; then
-    /usr/bin/footclient --app-id=file-picker -W 120x32 "$@"
+    "$HOME/.local/bin/footclient" --app-id=file-picker -W 120x32 "$@"
   else
     /usr/bin/foot --app-id=file-picker -W 120x32 "$@"
   fi

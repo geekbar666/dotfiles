@@ -53,9 +53,12 @@
 /* ---------------------------------------------------------------- look (from style.css) */
 #define BAR_H     24   /* was 26; 24 = 2 rows of the 12px ASCII wallpaper grid (2026-11-30) */
 #define FONT      "JetBrainsMono Nerd Font:pixelsize=%d:style=Medium"
-#define C_FG      0xe6e6e6
-#define C_GREY    0x4d4d4d
-#define C_DIM     0x808080
+/* colours come from the lite theme (~/.config/lite/theme.conf, lite-theme; 2026-11-30), re-read on SIGUSR2.
+ * Defaults = the Black theme. bg = blacks, fg = whites, soft = secondary text, dim = frames, line = muted icons. */
+static uint32_t th_bg = 0x000000, th_fg = 0xe6e6e6, th_soft = 0xb3b3b3, th_dim = 0x808080, th_line = 0x4d4d4d, th_bright = 0xffffff;
+#define C_FG      th_fg
+#define C_GREY    th_line
+#define C_DIM     th_dim
 #define TIP_DELAY 300   /* ms of hovering before the panel shows */
 #define C_HOVER   0x1a1a1a
 #define TRAY_ICON 15
@@ -282,7 +285,7 @@ static void draw(void) {
     if (!b) { need_draw = 1; return; }   /* both busy: try again on release */
     need_draw = 0;
     pixman_image_t *img = b->img;
-    fill(img, 0, 0, bar_w, BAR_H, 0x000000);
+    fill(img, 0, 0, bar_w, BAR_H, th_bg);
     nareas = 0;
 
     /* left */
@@ -291,18 +294,18 @@ static void draw(void) {
     w = 12 + text_w(logo) + 12;
     add_area(x, x + w, A_LOGO, 0);
     if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_FG);
-    text(img, x + 12, logo, hover == nareas - 1 ? 0 : C_FG); x += w;
+    text(img, x + 12, logo, hover == nareas - 1 ? th_bg : C_FG); x += w;
     if (*appname) {
         w = 4 + text_w(appname) + 10;
         add_area(x, x + w, A_APP, 0);
         if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_FG);
-        text(img, x + 4, appname, hover == nareas - 1 ? 0 : C_FG); x += w;
+        text(img, x + 4, appname, hover == nareas - 1 ? th_bg : C_FG); x += w;
     }
     for (int i = 0; i < 5; i++) {
         w = 8 + text_w(M_LABEL[i]) + 8;
         add_area(x, x + w, A_FILE + i, 0);
         if (hover == nareas - 1) fill(img, x, 0, w, BAR_H, C_FG);
-        text(img, x + 8, M_LABEL[i], hover == nareas - 1 ? 0 : C_FG); x += w;
+        text(img, x + 8, M_LABEL[i], hover == nareas - 1 ? th_bg : C_FG); x += w;
     }
 
     /* right, from the edge inwards */
@@ -314,7 +317,7 @@ static void draw(void) {
         char bt_[32]; bat_text(bt_, sizeof bt_);
         w = 9 + text_w(bt_) + 9; x -= w; add_area(x, x + w, A_BAT, 0);
         uint32_t fg = C_FG;
-        if (strcmp(bat_status, "Charging") && bat_cap <= 20) { fill(img, x, 0, w, BAR_H, bat_cap <= 10 ? 0xffffff : C_FG); fg = 0; }
+        if (strcmp(bat_status, "Charging") && bat_cap <= 20) { fill(img, x, 0, w, BAR_H, bat_cap <= 10 ? th_bright : C_FG); fg = th_bg; }
         text(img, x + 9, bt_, fg);
     }
     if (vol >= 0) { const char *s = vol_icon(); w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_VOL, 0); text(img, x + 9, s, muted ? C_GREY : C_FG); }
@@ -334,7 +337,7 @@ static void draw(void) {
             add_area(ax0, ax1, A_TRAY, i);
             if (it->attention) fill(img, x - 2, yi - 2, TRAY_ICON + 4, TRAY_ICON + 4, C_FG);
             if (it->icon) pixman_image_composite32(PIXMAN_OP_OVER, it->icon, NULL, img, 0, 0, 0, 0, x, yi, TRAY_ICON, TRAY_ICON);
-            else { int tw = text_w(it->letter); text(img, x + (TRAY_ICON - tw) / 2, it->letter, it->attention ? 0 : C_FG); }
+            else { int tw = text_w(it->letter); text(img, x + (TRAY_ICON - tw) / 2, it->letter, it->attention ? th_bg : C_FG); }
         }
         x -= 9;
     }
@@ -644,6 +647,22 @@ static void font_load(void) {
     const char *names[] = { name };
     struct fcft_font *f = fcft_from_name(1, names, NULL);
     if (f) { if (font) fcft_destroy(font); font = f; }
+}
+static void theme_load(void) {
+    char path[1024]; snprintf(path, sizeof path, "%s/.config/lite/theme.conf", getenv("HOME"));
+    char *t = slurp(path); if (!t) return;
+    int has_bright = 0;
+    for (char *l = strtok(t, "\n"); l; l = strtok(NULL, "\n")) {
+        char *eq = strchr(l, '='); if (!eq) continue; *eq = 0;
+        char *v = eq + 1; if (*v == '#') v++;
+        if (strlen(v) < 6) continue;
+        uint32_t c = (uint32_t)strtoul(v, NULL, 16) & 0xffffff;
+        if (!strcmp(l, "bg")) th_bg = c; else if (!strcmp(l, "fg")) th_fg = c; else if (!strcmp(l, "soft")) th_soft = c;
+        else if (!strcmp(l, "dim")) th_dim = c; else if (!strcmp(l, "line")) th_line = c;
+        else if (!strcmp(l, "bright")) { th_bright = c; has_bright = 1; }
+    }
+    if (!has_bright) th_bright = th_fg;
+    free(t);
 }
 static void settings_load(void) {
     char path[1024], v[128]; const char *home = getenv("HOME");
@@ -1330,18 +1349,18 @@ static void np_draw(void) {
     for (int i = 0; i < np_visible(); i++) {
         Pop *pp = pops[i]; int ch = pp->h;
         wl_region_add(reg, 0, y, w, ch);
-        fill(img, 0, y, w, ch, pp->critical ? C_FG : i == np_hover ? C_DIM : 0x4d4d4d);   /* 1 px frame, brighter on hover */
-        fill(img, 1, y + 1, w - 2, ch - 2, 0x000000);
+        fill(img, 0, y, w, ch, pp->critical ? C_FG : i == np_hover ? C_DIM : th_line);   /* 1 px frame, brighter on hover */
+        fill(img, 1, y + 1, w - 2, ch - 2, th_bg);
         if (pp->icon) pixman_image_composite32(PIXMAN_OP_OVER, pp->icon, NULL, img, 0, 0, 0, 0, NP_PX, y + 1 + NP_PY, NP_ICON, NP_ICON);
         int tx = np_text_x(pp), ty = y + 1 + NP_PY;
         for (int l = 0; l < pp->nlines; l++) {
             struct fcft_font *save = font; if (pp->lines[l].bold && font_bold) font = font_bold;
-            text_at(img, tx, ty + l * lh + tb, pp->lines[l].s, pp->lines[l].dim ? 0xb3b3b3 : C_FG);
+            text_at(img, tx, ty + l * lh + tb, pp->lines[l].s, pp->lines[l].dim ? th_soft : C_FG);
             font = save;
         }
         /* × top-right: grey, white block with a black × while hovered */
         int xw = text_w(NP_X), xx = w - NP_PX - xw, xy = ty;
-        if (i == np_xhover) { fill(img, xx - 4, xy, xw + 8, lh, C_FG); text_at(img, xx, xy + tb, NP_X, 0x000000); }
+        if (i == np_xhover) { fill(img, xx - 4, xy, xw + 8, lh, C_FG); text_at(img, xx, xy + tb, NP_X, th_bg); }
         else text_at(img, xx, xy + tb, NP_X, i == np_hover ? C_FG : C_DIM);
         y += ch + NP_GAP;
     }
@@ -1653,7 +1672,7 @@ static void tip_render(pixman_image_t *img, Row *rows, int n, int w, int h) {
     int cw = tip_cw(), lh = tip_lh();
     bold_load();
     fill(img, 0, 0, w, h, C_DIM);                 /* 1 px frame */
-    fill(img, 1, 1, w - 2, h - 2, 0x000000);
+    fill(img, 1, 1, w - 2, h - 2, th_bg);
     int tb = (lh + font->ascent - font->descent + 1) / 2;   /* baseline inside a row */
     for (int i = 0; i < n; i++) {
         int y = 1 + TIP_VPAD + i * lh, base = y + tb, x = 1 + cw;
@@ -1665,7 +1684,7 @@ static void tip_render(pixman_image_t *img, Row *rows, int n, int w, int h) {
         if (*rows[i].val) text_at(img, w - 1 - cw - text_w(rows[i].val), base, rows[i].val, C_DIM);
         if (rows[i].hl0 >= 0) {   /* the highlighted chars in black on the white block */
             char tmp[64]; snprintf(tmp, sizeof tmp, "%.*s", rows[i].hln, rows[i].lab + rows[i].hl0);
-            text_at(img, x + rows[i].hl0 * cw, base, tmp, 0x000000);
+            text_at(img, x + rows[i].hl0 * cw, base, tmp, th_bg);
         }
     }
 }
@@ -1934,7 +1953,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
-            else if (si.ssi_signo == SIGUSR2) { settings_load(); notif_load(); dnd_load(); }
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
@@ -1966,6 +1985,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
     fcft_init(FCFT_LOG_COLORIZE_NEVER, false, FCFT_LOG_CLASS_ERROR);
+    theme_load();
     settings_load();
     if (!font) { fprintf(stderr, "litebar: font not found\n"); return 1; }
 

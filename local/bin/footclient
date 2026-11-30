@@ -1,0 +1,12 @@
+#!/bin/sh
+# footclient with the lite theme's colours (lite-theme, 2026-11-30): the foot server read foot.ini when it started,
+# so new windows get the current theme as -o overrides. Delete this file to undo.
+t="$HOME/.config/lite/theme.conf"
+if [ -r "$t" ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in name) name=$v ;; bg) bg=$v ;; fg) fg=$v ;; soft) soft=$v ;; line) line=$v ;; esac
+    done < "$t"
+    [ -n "$bg" ] && [ -n "$fg" ] && if [ "$name" = Black ]; then set -- -o "colors.background=$bg" -o "colors.foreground=$fg" "$@"; else set -- -o "colors.background=$bg" -o "colors.foreground=$fg" \
+        -o "colors.regular0=$bg" -o "colors.bright0=${line:-4d4d4d}" -o "colors.regular7=${soft:-b3b3b3}" -o "colors.bright7=$fg" "$@"; fi
+fi
+exec /usr/bin/footclient "$@"

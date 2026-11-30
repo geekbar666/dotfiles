@@ -310,6 +310,22 @@ static void tui_cellpx(int *cw, int *ch) {   /* size of one cell in pixels (foot
     struct winsize ws; *cw = 9; *ch = 20;
     if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && ws.ws_xpixel && ws.ws_ypixel) { *cw = ws.ws_xpixel / ws.ws_col; *ch = ws.ws_ypixel / ws.ws_row; }
 }
+/* lite theme (2026-11-30): grey text = the theme's "dim", the reveal animation's black = its "bg".
+ * Read once when the TUI starts (~/.config/lite/theme.conf, written by lite-theme). Text/background themselves come
+ * from foot (footclient wrapper passes the theme). Defaults = the Black theme. */
+static char th_grey[32] = "38;5;244", th_bgrgb[32] = "0;0;0", th_bghex[8] = "000000";
+static void lt_theme_load(void) {
+    char p[1024]; snapf(p, sizeof p, "%s/.config/lite/theme.conf", getenv("HOME") ? getenv("HOME") : "");
+    char *t = slurp(p); if (!t) return;
+    for (char *l = strtok(t, "\n"); l; l = strtok(NULL, "\n")) {
+        char *eq = strchr(l, '='); if (!eq || strlen(eq + 1) < 6) continue; *eq = 0;
+        char *v = eq + 1; if (*v == '#') v++;
+        unsigned c = (unsigned)strtoul(v, NULL, 16);
+        if (!strcmp(l, "dim")) snapf(th_grey, sizeof th_grey, "38;2;%u;%u;%u", c >> 16 & 255, c >> 8 & 255, c & 255);
+        else if (!strcmp(l, "bg")) { snapf(th_bgrgb, sizeof th_bgrgb, "%u;%u;%u", c >> 16 & 255, c >> 8 & 255, c & 255); snapf(th_bghex, sizeof th_bghex, "%06x", c & 0xffffff); }
+    }
+    free(t);
+}
 static void tui_size(void) {
     struct winsize ws;
     int h = 24, w = 80;
@@ -339,6 +355,7 @@ static void on_sig(int s) { tui_end(); jobs_kill(); signal(s, SIG_DFL); raise(s)
 static void on_winch(int s) { (void)s; got_winch = 1; }
 static void tui_begin(int mouse) {
     static int sigs_set;
+    lt_theme_load();
     tcgetattr(0, &tio_orig);
     fcntl(1, F_SETFL, fcntl(1, F_GETFL) & ~O_NONBLOCK);   /* frames are bigger than the pty buffer: never drop the tail */
     struct termios t = tio_orig;
@@ -403,7 +420,7 @@ static void render(int halves) {   /* halves = revealed half-rows (2*H = everyth
     for (int y = 0; y < H; y++) {
         sprintf_(&b, "\033[%d;1H", y + 1);
         if (y == nvis && halves % 2) {   /* the leading edge: top half black (▀), bottom half still see-through */
-            sputs(&b, "\033[0;38;2;0;0;0m"); rep(&b, "▀", W); continue;
+            sprintf_(&b, "\033[0;38;2;%sm", th_bgrgb); rep(&b, "▀", W); continue;
         }
         if (y >= nvis) { sputs(&b, "\033[0m\033[2K"); continue; }   /* not revealed yet: transparent */
         int last = -1;
@@ -413,8 +430,8 @@ static void render(int halves) {   /* halves = revealed half-rows (2*H = everyth
                 sputs(&b, "\033[0");
                 if (c->a & A_BOLD) sputs(&b, ";1");
                 if (c->a & A_REV) sputs(&b, ";7");
-                if (c->a & A_GREY) sputs(&b, ";38;5;244");
-                if (reveal_pending) sputs(&b, ";48;2;0;0;0");   /* solid black while the window is see-through */
+                if (c->a & A_GREY) { sputs(&b, ";"); sputs(&b, th_grey); }
+                if (reveal_pending) sprintf_(&b, ";48;2;%s", th_bgrgb);   /* solid black while the window is see-through */
                 sputs(&b, "m"); last = c->a;
             }
             sputs(&b, c->ch);
@@ -439,7 +456,7 @@ static void flush(void) {
             if (p >= 1) break;
             sleep_ms(8);
         }
-        wrs("\033]11;[100]#000000\033\\");   /* back to an opaque background */
+        { char o[64]; snapf(o, sizeof o, "\033]11;[100]#%s\033\\", th_bghex); wrs(o); }   /* back to an opaque background */
         reveal_pending = 0;
     }
     render(2 * H);   /* argument is in half-rows */

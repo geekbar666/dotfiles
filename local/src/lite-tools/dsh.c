@@ -215,7 +215,13 @@ static int cmd_watch(const char *title) {
             if (arg) {
                 *arg = 0; arg += 2;
                 if (!strcmp(line, "closewindow") && !strcmp(short_addr(arg), me)) finish(0);
-                if (!strcmp(line, "activewindowv2") && *arg && strcmp(short_addr(arg), me)) finish(1);
+                if (!strcmp(line, "activewindowv2") && *arg && strcmp(short_addr(arg), me)) {
+                    /* a colour picker opened from System Preferences (lite-theme pick) doesn't close the popup */
+                    static Clients cs2; get_clients(&cs2); int keep = 0;
+                    for (int i = 0; i < cs2.n; i++)
+                        if (!strcmp(short_addr(cs2.c[i].addr), short_addr(arg)) && strcasestr(cs2.c[i].cls, "zenity")) keep = 1;
+                    if (!keep) finish(1);
+                }
             }
             line = nl + 1;
         }

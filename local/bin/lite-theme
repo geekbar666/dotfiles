@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""lite-theme: one colour theme for the whole lite desktop (2026-11-30).
+
+  lite-theme list              theme names (~/.config/lite/themes/*.theme)
+  lite-theme current           name of the active theme
+  lite-theme set NAME          switch to a theme and apply it everywhere
+  lite-theme get ROLE          hex of a role in the active theme (bg fg soft dim line)
+  lite-theme color ROLE HEX    change one colour: copies the active theme into "Custom" and switches to it
+  lite-theme pick ROLE         colour picker (zenity) for one colour, then like `color`
+  lite-theme apply             re-apply the active theme
+
+Roles: bg = the blacks, fg = the whites (main text), soft = secondary text, dim = frames/hints, line = borders.
+Applies to: foot (config + every open window, live), new footclient windows (~/.local/bin/footclient wrapper),
+litebar (bar + notification pop-ups, SIGUSR2), the C popups (lt.h reads the theme when they open), fuzzel,
+wob (restarted), hyprlock, yazi (theme.toml from ~/.config/lite/yazi-theme.toml.tmpl)."""
+import os, re, sys, glob, subprocess
+
+HOME = os.path.expanduser('~')
+LITE = f'{HOME}/.config/lite'
+THEMES = f'{LITE}/themes'
+CUR = f'{LITE}/theme.conf'
+ROLES = ('bg', 'fg', 'soft', 'dim', 'line')
+EXTRA = ('bright', 'border', 'hover')   # optional fine-tuning; missing = derived from the five roles
+NAMES = {'bg': 'Background', 'fg': 'Text', 'soft': 'Soft text', 'dim': 'Dim', 'line': 'Lines'}
+
+
+def read(path):
+    t = {}
+    for l in open(path):
+        if '=' in l:
+            k, v = l.strip().split('=', 1)
+            k, v = k.strip(), v.strip()
+            t[k] = v if k == 'name' else v.lstrip('#').lower()
+    return t
+
+
+def write(path, t):
+    with open(path + '.tmp', 'w') as f:
+        for k in ('name',) + ROLES + EXTRA:
+            if k in t:
+                f.write(f'{k}={t[k]}\n')
+    os.replace(path + '.tmp', path)
+
+
+def current():
+    if os.path.exists(CUR):
+        return read(CUR)
+    t = read(f'{THEMES}/Black.theme'); t['name'] = 'Black'; return t
+
+
+def mix(a, b, f):
+    a = [int(a[i:i + 2], 16) for i in (0, 2, 4)]; b = [int(b[i:i + 2], 16) for i in (0, 2, 4)]
+    return ''.join('%02x' % round(x + (y - x) * f) for x, y in zip(a, b))
+
+
+def edit(path, fn):
+    try:
+        s = open(path).read()
+    except FileNotFoundError:
+        return
+    n = fn(s)
+    if n != s:
+        with open(path + '.tmp', 'w') as f:
+            f.write(n)
+        os.replace(path + '.tmp', path)
+
+
+def ini_section(s, section, values):
+    """set key=value lines inside [section] of an ini file (adds missing keys at the end of the section)"""
+    m = re.search(r'^\[%s\]\s*$' % re.escape(section), s, re.M)
+    if not m:
+        return s.rstrip('\n') + f'\n\n[{section}]\n' + ''.join(f'{k}={v}\n' for k, v in values.items())
+    start = m.end()
+    nxt = re.search(r'^\[', s[start:], re.M)
+    end = start + nxt.start() if nxt else len(s)
+    body = s[start:end]
+    for k, v in values.items():
+        pat = re.compile(r'^%s\s*=.*$' % re.escape(k), re.M)
+        if pat.search(body):
+            body = pat.sub(f'{k}={v}', body, count=1)
+        else:
+            body = body.rstrip('\n') + f'\n{k}={v}\n'
+    body = body.rstrip('\n') + '\n' + ('\n' if nxt else '')
+    return s[:start] + body + s[end:]
+
+
+PALETTE = ('regular0', 'bright0', 'regular7', 'bright7')
+
+
+def keep_palette(t):
+    # Black = the original setup: leave foot's own ANSI palette alone (fish autosuggestions etc. look as before)
+    return t.get('name') == 'Black'
+
+
+def foot_colors(t):
+    # palette entries used for greys by fish/TUIs: 0 black, 8 grey (bright0), 7 light grey, 15 white (bright7)
+    c = {'background': t['bg'], 'foreground': t['fg']}
+    if not keep_palette(t):
+        c.update({'regular0': t['bg'], 'bright0': t['line'], 'regular7': t['soft'], 'bright7': t['fg']})
+    return c
+
+
+def drop_keys(s, section, keys):
+    m = re.search(r'^\[%s\]\s*$' % re.escape(section), s, re.M)
+    if not m:
+        return s
+    nxt = re.search(r'^\[', s[m.end():], re.M)
+    end = m.end() + nxt.start() if nxt else len(s)
+    body = re.sub(r'^(%s)\s*=.*\n' % '|'.join(keys), '', s[m.end():end], flags=re.M)
+    return s[:m.end()] + body + s[end:]
+
+
+def live_terminals(t):
+    """recolour every open foot window: write OSC colour sequences to their ptys"""
+    seq = f'\033]10;#{t["fg"]}\033\\\033]11;#{t["bg"]}\033\\'
+    if keep_palette(t):
+        seq += '\033]104;0;8;7;15\033\\'          # back to foot's own palette
+    else:
+        seq += (f'\033]4;0;#{t["bg"]}\033\\\033]4;8;#{t["line"]}\033\\'
+                f'\033]4;7;#{t["soft"]}\033\\\033]4;15;#{t["fg"]}\033\\')
+    foot = set(subprocess.run(['pgrep', '-x', 'foot'], capture_output=True, text=True).stdout.split())
+    ttys = set()
+    for p in glob.glob('/proc/[0-9]*'):
+        try:
+            ppid = open(f'{p}/stat').read().rsplit(')', 1)[1].split()[1]
+            if ppid in foot:
+                tty = os.readlink(f'{p}/fd/0')
+                if tty.startswith('/dev/pts/'):
+                    ttys.add(tty)
+        except (OSError, IndexError):
+            pass
+    for tty in ttys:
+        try:
+            fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            os.write(fd, seq.encode()); os.close(fd)
+        except OSError:
+            pass
+
+
+def full(t):
+    t = dict(t)
+    t.setdefault('bright', t['fg']); t.setdefault('border', t['line']); t.setdefault('hover', mix(t['bg'], t['fg'], 0.1))
+    return t
+
+
+def apply(t):
+    t = full(t); hover = t['hover']
+    # foot: config (plain foot, server restarts) - new footclient windows get it from the wrapper
+    edit(f'{HOME}/.config/foot/foot.ini', lambda s: ini_section(drop_keys(s, 'colors', PALETTE), 'colors', foot_colors(t)))
+    live_terminals(t)
+    # fuzzel (read at every launch)
+    edit(f'{HOME}/.config/fuzzel/fuzzel.ini', lambda s: ini_section(s, 'colors', {
+        'background': t['bg'] + 'ff', 'text': t['soft'] + 'ff', 'prompt': t['bright'] + 'ff', 'input': t['bright'] + 'ff',
+        'placeholder': t['line'] + 'ff', 'selection': t['fg'] + 'ff', 'selection-text': t['bg'] + 'ff',
+        'selection-match': t['bg'] + 'ff', 'match': t['bright'] + 'ff', 'border': t['border'] + 'ff', 'counter': t['line'] + 'ff'}))
+    # wob (read at start: restarted below)
+    def wob(s):
+        for k, v in (('background_color', t['bg']), ('border_color', t['border']), ('bar_color', t['fg'])):
+            s = re.sub(r'^%s\s*=.*$' % k, f'{k} = {v.upper()}FF', s, flags=re.M)
+        return s
+    edit(f'{HOME}/.config/wob/wob.ini', wob)
+    # hyprlock (read when locking)
+    def lock(s):
+        for k, v in (('text', t['fg']), ('grey', t['dim']), ('bg', t['bg'])):
+            s = re.sub(r'^\$%s = rgb\([0-9a-fA-F]{6}\)$' % k, f'${k} = rgb({v})', s, flags=re.M)
+        return s
+    edit(f'{HOME}/.config/hypr/hyprlock.conf', lock)
+    # yazi (read at start)
+    tmpl = f'{LITE}/yazi-theme.toml.tmpl'
+    if os.path.exists(tmpl):
+        s = open(tmpl).read()
+        for k in ROLES + EXTRA:
+            s = s.replace('{%s}' % k, '#' + t[k])
+        with open(f'{HOME}/.config/yazi/theme.toml', 'w') as f:
+            f.write(s)
+    # litebar re-reads ~/.config/lite/theme.conf on SIGUSR2
+    subprocess.run(['pkill', '-USR2', '-x', 'litebar'])
+    # wob: restart the `tail -f FIFO | wob` pipeline ds started
+    if subprocess.run(['pgrep', '-x', 'wob'], capture_output=True).returncode == 0:
+        fifo = f'{os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())}/wob.fifo'
+        subprocess.run(['pkill', '-x', 'wob']); subprocess.run(['pkill', '-f', f'^tail -f {fifo}'])
+        subprocess.Popen(['setsid', 'sh', '-c', f"tail -f '{fifo}' | wob"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def set_theme(name):
+    path = f'{THEMES}/{name}.theme'
+    if not os.path.exists(path):
+        sys.exit(f'no theme {name!r}; try: lite-theme list')
+    t = read(path); t['name'] = name
+    write(CUR, t); apply(t)
+
+
+def set_color(role, hexv):
+    hexv = hexv.strip().lstrip('#').lower()
+    m = re.fullmatch(r'rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*[\d.]+)?\)', hexv)   # zenity prints rgb(r,g,b)
+    if m:
+        hexv = '%02x%02x%02x' % tuple(int(x) for x in m.groups())
+    if role not in ROLES or not re.fullmatch(r'[0-9a-f]{6}', hexv):
+        sys.exit(f'usage: lite-theme color {"|".join(ROLES)} RRGGBB')
+    t = current(); t[role] = hexv; t['name'] = 'Custom'
+    # extras that depend on the changed colour follow it again
+    for dep in {'fg': ('bright', 'hover'), 'bg': ('hover',), 'line': ('border',)}.get(role, ()):
+        t.pop(dep, None)
+    write(f'{THEMES}/Custom.theme', {k: t[k] for k in ROLES + EXTRA if k in t})
+    write(CUR, t); apply(t)
+
+
+def pick(role):
+    t = current()
+    r = subprocess.run(['zenity', '--color-selection', '--show-palette', f'--color=#{t[role]}',
+                        f'--title={NAMES.get(role, role)} colour'], capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip():
+        set_color(role, r.stdout.strip())
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        sys.exit(__doc__)
+    c = a[0]
+    if c == 'list':
+        print('\n'.join(sorted(os.path.basename(p)[:-6] for p in glob.glob(f'{THEMES}/*.theme'))))
+    elif c == 'current':
+        print(current().get('name', 'Black'))
+    elif c == 'get' and len(a) == 2:
+        print('#' + current().get(a[1], ''))
+    elif c == 'set' and len(a) == 2:
+        set_theme(a[1])
+    elif c == 'color' and len(a) == 3:
+        set_color(a[1], a[2])
+    elif c == 'pick' and len(a) == 2:
+        pick(a[1])
+    elif c == 'apply':
+        apply(current())
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()
