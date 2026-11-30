@@ -15,3 +15,4 @@ socat
 greetd
 gcc make   # builds the C popups in local/src/lite-tools
 libwayland-bin libwayland-dev wayland-protocols libfcft-dev libpixman-1-dev libpng-dev libsystemd-dev pkg-config   # litebar (the top bar)
+python3-pil python3-numpy   # ascii-wall (picture -> coloured ASCII wallpaper)

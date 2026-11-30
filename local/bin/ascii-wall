@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""ascii-wall: turn a picture into a coloured-ASCII wallpaper on pure black.
+
+Each cell of the picture gets the printable ASCII character whose *shape* best
+matches the light/dark pattern inside that cell (not just its brightness), drawn
+in the cell's own colour. Output is a PNG the size of the screen.
+
+usage: ascii-wall IN OUT [--size 1920x1080] [--font-size 12] [--fit fill|contain]
+                  [--focus 0.5] [--align right|center|left]
+  fill (default): crop the picture to the screen's shape (16:9) so the characters
+                  cover the whole screen; --focus = which part to keep vertically
+                  (0 top, 0.5 middle, 1 bottom) - or horizontally for tall pictures.
+  contain:        whole picture, scaled to fit, flush with the bottom edge, --align.
+"""
+import argparse
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+FONT = "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf"
+CHARS = [chr(c) for c in range(32, 127)]
+
+
+def glyph_bank(font_size):
+    font = ImageFont.truetype(FONT, font_size)
+    cw = round(font.getlength("M"))
+    asc, desc = font.getmetrics()
+    ch = asc + desc
+    bank = np.zeros((len(CHARS), ch, cw), np.float32)
+    for i, c in enumerate(CHARS):
+        im = Image.new("L", (cw, ch), 0)
+        ImageDraw.Draw(im).text((0, 0), c, font=font, fill=255)
+        bank[i] = np.asarray(im, np.float32) / 255
+    return bank, cw, ch
+
+
+def convert(src, dst, size=(1920, 1080), font_size=12, align="right", fit="fill", focus=0.5, gamma=1.0, saturation=1.2, brighten=1.15, floor=0.12, invert=False, trim=0.0):
+    W, H = size
+    G, cw, ch = glyph_bank(font_size)
+    img = Image.open(src).convert("RGB")
+    if trim:                                  # cut off frames / photo edges
+        dx, dy = round(img.width * trim), round(img.height * trim)
+        img = img.crop((dx, dy, img.width - dx, img.height - dy))
+    if fit == "fill":
+        # enough whole cells to cover the screen (edge cells get trimmed at the end)
+        cols, rows = -(-W // cw), -(-H // ch)
+        want = cols * cw / (rows * ch)
+        iw, ih = img.size
+        if iw / ih > want:                    # too wide: trim the sides
+            nw = round(ih * want); x0 = round((iw - nw) * focus)
+            img = img.crop((x0, 0, x0 + nw, ih))
+        else:                                 # too tall: trim top/bottom
+            nh = round(iw / want); y0 = round((ih - nh) * focus)
+            img = img.crop((0, y0, iw, y0 + nh))
+    else:
+        # fit picture inside the screen in whole cells
+        scale = min(W / img.width, H / img.height)
+        cols = max(1, int(img.width * scale) // cw)
+        rows = max(1, int(img.height * scale) // ch)
+    big = np.asarray(img.resize((cols * cw, rows * ch), Image.LANCZOS), np.float32) / 255
+    if invert:
+        # "dark mode": flip lightness but keep hue and saturation (HLS lightness
+        # L -> 1-L is an equal shift of all three channels by 1-max-min), so a cream
+        # background goes black, black lines go white, a red circle stays red
+        big = np.clip(big + (1 - big.max(-1, keepdims=True) - big.min(-1, keepdims=True)), 0, 1)
+    cells = big.reshape(rows, ch, cols, cw, 3).transpose(0, 2, 1, 3, 4)   # r,c,ch,cw,3
+    lum_w = np.array([0.2126, 0.7152, 0.0722], np.float32)
+    # lightness = strongest channel (HSV "value"): a vivid blue reads as bright on
+    # black, which plain luminance (blue counts 7%) would turn into near-empty cells
+    L = 0.75 * cells.max(-1) + 0.25 * (cells @ lum_w)                    # r,c,ch,cw
+    C = cells.mean(axis=(2, 3))                                           # r,c,3
+    # draw colour = the cell's real colour, brightened by one gain for the whole
+    # picture (so relative brightness between areas is kept), plus a bit of saturation
+    C = C / max(np.percentile(C.max(-1), 98), 1e-3)
+    D = np.clip(C * brighten, 0, 1)
+    grey = (D @ lum_w)[..., None]
+    D = np.clip(grey + (D - grey) * saturation, 0, 1)
+    # ink per cell: never sparse (colour has to show), denser where the picture is
+    # lighter. The picture's own dark..light range (2nd..99th pct) is stretched first.
+    lo, hi = np.percentile(L, [2, 99])
+    t = np.clip((L - lo) / max(hi - lo, 1e-3), 0, 1) ** gamma           # r,c,ch,cw
+    t = floor + (1 - floor) * t
+    n = len(CHARS)
+    dens = G.reshape(n, -1).mean(1)
+    cmax = np.sort(dens)[-2]
+    want = t.mean(axis=(2, 3)).reshape(-1) * cmax                       # ink wanted per cell
+    # shape: 3x5 coarse pattern, zero-mean + unit length, compared by correlation
+    def coarse(a, r=5, c=3):
+        h, w = a.shape[-2:]
+        a = a[..., : h // r * r, : w // c * c]
+        return a.reshape(*a.shape[:-2], r, h // r, c, w // c).mean(axis=(-3, -1)).reshape(*a.shape[:-2], -1)
+    def unit(v):
+        v = v - v.mean(-1, keepdims=True)
+        return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-6)
+    gs = unit(coarse(G))                                                 # n,15
+    tc = coarse(t).reshape(rows * cols, -1)
+    edge = np.clip(tc.std(-1) * 4, 0, 1)                                 # 0 flat .. 1 strong edge
+    ts = unit(tc)
+    score = ((dens[None] - want[:, None]) / cmax) ** 2 * 6 - (ts @ gs.T) * edge[:, None] * 0.25
+    best = score.argmin(1).reshape(rows, cols)
+    out_cells = G[best][..., None] * D[:, :, None, None, :]              # r,c,ch,cw,3
+    art = out_cells.transpose(0, 2, 1, 3, 4).reshape(rows * ch, cols * cw, 3)
+    aw, ah = cols * cw, rows * ch
+    if fit == "fill":                         # keep bottom row whole, trim top/right overflow
+        art = art[ah - H:, (aw - W) // 2:(aw - W) // 2 + W]
+        Image.fromarray((art * 255 + 0.5).astype(np.uint8)).save(dst, optimize=True)
+        return cols, rows
+    canvas = np.zeros((H, W, 3), np.float32)
+    x = {"right": W - aw, "center": (W - aw) // 2, "left": 0}[align]
+    y = H - ah                                    # flush with the bottom
+    canvas[y:y + ah, x:x + aw] = art
+    Image.fromarray((canvas * 255 + 0.5).astype(np.uint8)).save(dst, optimize=True)
+    return cols, rows
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("src"); p.add_argument("dst")
+    p.add_argument("--size", default="1920x1080")
+    p.add_argument("--font-size", type=int, default=10)
+    p.add_argument("--align", default="right", choices=["right", "center", "left"])
+    p.add_argument("--fit", default="fill", choices=["fill", "contain"])
+    p.add_argument("--focus", type=float, default=0.5)
+    p.add_argument("--invert", action="store_true", help="dark mode for light-background pictures (keeps colours)")
+    p.add_argument("--trim", type=float, default=0.0, help="cut this fraction off every edge first (frames)")
+    p.add_argument("--floor", type=float, default=0.12, help="minimum ink in the darkest areas (0-1)")
+    p.add_argument("--gamma", type=float, default=1.0, help=">1 = sparser/darker, <1 = denser")
+    a = p.parse_args()
+    w, h = map(int, a.size.lower().split("x"))
+    cols, rows = convert(a.src, a.dst, (w, h), a.font_size, a.align, a.fit, a.focus, a.gamma, floor=a.floor, invert=a.invert, trim=a.trim)
+    print(f"{a.dst}: {cols}x{rows} characters")
