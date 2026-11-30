@@ -1,0 +1,7 @@
+[Unit]
+Description=Compress idle memory into zram
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/reclaim-idle
+Nice=19
