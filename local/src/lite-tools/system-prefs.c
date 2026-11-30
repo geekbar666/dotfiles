@@ -313,7 +313,7 @@ static void do_set(Item *it, const Val *v) {
     case S_BRIGHT: snapf(a, sizeof a, "%d%%", (int)v->n); free(RUN(0, 5000, NULL, "brightnessctl", "-q", "set", a)); break;
     case S_POWER: free(RUN(0, 5000, NULL, "powerprofilesctl", "set", (char *)v->s)); break;
     case S_WALL: { char p[2048]; snapf(p, sizeof p, "%s/%s", WALLS, v->s); free(RUN(0, 10000, NULL, "awww", "img", p, "--transition-type", "fade", "--transition-duration", "0.7")); break; }
-    case S_DND: free(RUN(0, 5000, NULL, "makoctl", "mode", v->n ? "-a" : "-r", "do-not-disturb")); break;
+    case S_DND: free(RUN(0, 5000, NULL, "makoctl", "mode", v->n ? "-a" : "-r", "do-not-disturb")); free(RUN(0, 2000, NULL, "pkill", "-USR2", "-x", "litebar")); break;   /* bar's bell shows DND */
     }
     /* show the new value now; re-read the real one shortly */
     if (it->get) { it->v = *v; it->t = now_ms() - 2500; }

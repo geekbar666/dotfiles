@@ -122,7 +122,7 @@ static int net_dirty = 1, bt_dirty = 1;
 /* notification history (bell) */
 static sd_bus *monbus;
 static char notif_path[512], notif_seen_path[512];
-static int notif_count, notif_unread;
+static int notif_count, notif_unread, notif_dnd;   /* dnd = mako's do-not-disturb mode (bell with a slash) */
 
 /* clickable areas from the last draw */
 enum { A_LOGO, A_APP, A_FILE, A_EDIT, A_VIEW, A_WINDOW, A_HELP, A_TRAY, A_NET, A_BT, A_VOL, A_BAT, A_BELL, A_CLOCK };
@@ -292,7 +292,7 @@ static void draw(void) {
     /* right, from the edge inwards */
     x = bar_w;
     w = 9 + text_w(clock_text) + 12; x -= w; add_area(x, x + w, A_CLOCK, 0); text(img, x + 9, clock_text, C_FG);
-    { const char *s = notif_unread ? "\U000f009a" : "\U000f009c";   /* filled bell = unread, outline = all read */
+    { const char *s = notif_dnd ? "\U000f009b" : notif_unread ? "\U000f009a" : "\U000f009c";   /* bell-off = DND, filled = unread, outline = all read */
       w = 9 + text_w(s) + 9; x -= w; add_area(x, x + w, A_BELL, 0); text(img, x + 9, s, C_FG); }   /* always white (2026-11-30) */
     if (bat_cap >= 0) {
         char bt_[32]; bat_text(bt_, sizeof bt_);
@@ -1007,6 +1007,12 @@ static void notif_load(void) {   /* count entries and unread ones (newer than th
     if (f) fclose(f);
     if (c != notif_count || u != notif_unread) { notif_count = c; notif_unread = u; need_draw = 1; }
 }
+static void dnd_load(void) {
+    char o[256] = ""; FILE *f = popen("makoctl mode 2>/dev/null", "r");
+    if (f) { size_t k = fread(o, 1, sizeof o - 1, f); o[k] = 0; pclose(f); }
+    int d = strstr(o, "do-not-disturb") != NULL;
+    if (d != notif_dnd) { notif_dnd = d; need_draw = 1; }
+}
 static void notif_record(sd_bus_message *m) {
     const char *app = "", *icon = "", *sum = "", *body = ""; uint32_t rid = 0;
     if (sd_bus_message_read(m, "susss", &app, &rid, &icon, &sum, &body) < 0) return;
@@ -1184,7 +1190,7 @@ static int rows_bell(Row *rows) {   /* newest notification: app + time, summary,
     FILE *f = fopen(notif_path, "r"); char line[4096], last[4096] = "";
     while (f && fgets(line, sizeof line, f)) if (line[0] != '\n') snprintf(last, sizeof last, "%s", line);
     if (f) fclose(f);
-    if (!*last) { HEAD("Notifications", "%s", ""); LINE("nothing new"); rows[r - 1].dim = 1; return r; }
+    if (!*last) { HEAD("Notifications", "%s", notif_dnd ? "do not disturb" : ""); LINE("nothing new"); rows[r - 1].dim = 1; return r; }
     last[strcspn(last, "\n")] = 0;
     char *q = last, *t = strsep(&q, "\t"), *app = strsep(&q, "\t"), *sum = strsep(&q, "\t"), *body = q ? q : "";
     time_t tt = atoll(t), now = time(NULL); struct tm a, b; localtime_r(&tt, &a); localtime_r(&now, &b);
@@ -1198,6 +1204,7 @@ static int rows_bell(Row *rows) {   /* newest notification: app + time, summary,
     if (sum && *sum) { cut_cols(c, sizeof c, sum, 40); LINE("%s", c); }
     if (*body) { cut_cols(c, sizeof c, body, 40); LINE("%s", c); rows[r - 1].dim = 1; }
     if (notif_unread > 1) { LINE("%d more unread", notif_unread - 1); rows[r - 1].dim = 1; }
+    if (notif_dnd) { LINE("Do Not Disturb is on"); rows[r - 1].dim = 1; }
     return r;
 }
 static int tip_idx;
@@ -1464,7 +1471,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
-            else if (si.ssi_signo == SIGUSR2) { settings_load(); notif_load(); }
+            else if (si.ssi_signo == SIGUSR2) { settings_load(); notif_load(); dnd_load(); }
             else exit(0);
         }
     }
@@ -1525,7 +1532,7 @@ int main(void) {
     pa_connect();
 
     bat_update(); next_bat = now_ms() + 5000;
-    notif_init();
+    notif_init(); dnd_load();
     hypr_init();
 
     for (;;) {

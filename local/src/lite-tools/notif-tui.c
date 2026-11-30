@@ -3,14 +3,16 @@
  *   epoch \t app \t summary \t body      (one per line, oldest first)
  * This lists them newest first: app · time, summary, body (wrapped, max 3 lines). Scroll with the wheel or j/k,
  * "Clear All" (click it, or c) empties the history; the × at the end of each header line removes just that one. Opening marks everything as read (…/notifications.seen) and
- * tells litebar (SIGUSR2) so the bell goes back to the outline icon. */
+ * tells litebar (SIGUSR2) so the bell goes back to the outline icon.
+ * Bottom row: "[ ] Do Not Disturb" toggle (mako mode do-not-disturb: pop-ups hidden, still recorded here) and
+ * "Clear All", always shown, also when the list is empty. Keys: d = DND, c = clear all. */
 #include "lt.h"
 #include <sys/stat.h>
 
 typedef struct { long long t; char *app, *sum, *body; } Notif;
 static Notif *ns; static int nn;
 static char path[512], seen[512];
-static int top, btn_hover, x_hover = -1;   /* first visible list line; mouse over Clear All; entry whose × is hovered */
+static int top, btn_hover, dnd_hover, dnd, x_hover = -1;   /* first visible list line; mouse over Clear All; entry whose × is hovered */
 static time_t loaded_mtime = -1;
 
 /* the list as screen lines */
@@ -97,13 +99,21 @@ static void clamp_top(void) {
 }
 
 static const char *BTN = " Clear All ";
+static const char *DND_ON = " [x] Do Not Disturb ", *DND_OFF = " [ ] Do Not Disturb ";
+static int dnd_x(void) { return 2; }
+static int dnd_w(void) { return u8len(DND_ON); }
+static void dnd_read(void) { char *o = RUN(0, 2000, NULL, "makoctl", "mode"); dnd = strstr(o, "do-not-disturb") != NULL; free(o); }
 static int x_col(void) { return W - 3; }
 static int btn_x(void) { return W - 2 - u8len(BTN); }
 static void draw(void) {
-    clr(); frame(" Notifications ", nn ? " scroll  c clear  q quit " : " q quit ");
+    char title[48]; if (nn) snapf(title, sizeof title, " Notifications · %d ", nn); else snapf(title, sizeof title, " Notifications ");
+    clr(); frame(title, " scroll  d dnd  c clear  q quit ");
+    /* bottom row, always there: DND toggle on the left, Clear All on the right */
+    put(H - 2, dnd_x(), dnd ? DND_ON : DND_OFF, dnd_hover ? A_REV : dnd ? A_BOLD : 0);
+    put(H - 2, btn_x(), BTN, !nn ? A_GREY : btn_hover ? A_REV : A_BOLD);
     if (!nn) {
-        const char *e = "No notifications";
-        put(H / 2 - 1, (W - u8len(e)) / 2, e, A_GREY);
+        const char *e = dnd ? "No notifications · Do Not Disturb is on" : "No notifications";
+        put((H - 2) / 2, (W - u8len(e)) / 2, e, A_GREY);
         flush(); return;
     }
     clamp_top();
@@ -117,9 +127,6 @@ static void draw(void) {
         int ty = (lh - th) * top / (nl - lh);
         for (int y = 0; y < th; y++) put(1 + ty + y, W - 1, "┃", A_GREY);
     }
-    char cnt[32]; snapf(cnt, sizeof cnt, "%d notification%s", nn, nn == 1 ? "" : "s");
-    put(H - 2, 2, cnt, A_GREY);
-    put(H - 2, btn_x(), BTN, btn_hover ? A_REV : A_BOLD);
     flush();
 }
 
@@ -135,6 +142,10 @@ static void remove_one(int ent) {   /* rewrite the file without entry ent */
     spit(path, b.s ? b.s : ""); free(b.s);
     int keep = top; load(); build(); top = keep; x_hover = -1; tell_bar();
 }
+static void dnd_toggle(void) {
+    free(RUN(0, 2000, NULL, "makoctl", "mode", "-t", "do-not-disturb"));
+    dnd_read(); tell_bar();
+}
 static void clear_all(void) {
     spit(path, "");
     load(); build(); top = 0; mark_read();
@@ -146,7 +157,7 @@ int main(void) {
     snapf(path, sizeof path, "%s/.local/state/lite/notifications.tsv", h);
     snapf(seen, sizeof seen, "%s/.local/state/lite/notifications.seen", h);
     tui_begin(2);   /* mouse incl. motion (button hover) */
-    load(); build(); mark_read();
+    load(); build(); mark_read(); dnd_read();
     for (;;) {
         draw();
         int k = tui_key(2000);
@@ -163,6 +174,7 @@ int main(void) {
         else if (k == 'g' || k == K_HOME) top = 0;
         else if (k == 'G' || k == K_END) top = nl;
         else if (k == 'c' && nn) clear_all();
+        else if (k == 'd') dnd_toggle();
         else if (k == K_MOUSE) {
             int b = m_btn & ~(4 | 8 | 16 | 32);   /* drop modifier + motion bits */
             if (b == 64) top -= 3;          /* wheel up */
@@ -172,6 +184,9 @@ int main(void) {
                 int on = nn && m_y == H - 2 && m_x >= btn_x() && m_x < btn_x() + u8len(BTN);
                 btn_hover = on;
                 if (on && click) { clear_all(); continue; }
+                int don = m_y == H - 2 && m_x >= dnd_x() && m_x < dnd_x() + dnd_w();
+                dnd_hover = don;
+                if (don && click) { dnd_toggle(); continue; }
                 /* × of an entry: its header line, a little target around the glyph */
                 int li = top + m_y - 1, xe = -1;
                 if (m_y >= 1 && m_y <= list_h() && li < nl && ls[li].hdr && m_x >= x_col() - 1 && m_x <= x_col() + 1) xe = ls[li].ent;
