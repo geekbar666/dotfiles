@@ -160,3 +160,14 @@ function Tab:redraw()
 	end
 	return elements
 end
+
+-- ── Right-click = "Open with" menu at the mouse (~/.local/bin/open-with, fuzzel) ──
+local function shq(s) return "'" .. (tostring(s):gsub("'", "'\\''")) .. "'" end
+
+function Entity:click(event, up)
+	if up or event.is_middle then return end
+	ya.emit("reveal", { self._file.url })
+	if event.is_right then
+		ya.emit("shell", { "$HOME/.local/bin/open-with " .. shq(self._file.url), orphan = true })
+	end
+end
