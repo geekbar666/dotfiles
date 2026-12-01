@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Yazi
 Comment=Fast terminal file manager
-Exec=sh -c 'footclient -a yazi yazi "$@" || foot -a yazi yazi "$@"' sh %f
+Exec=sh -c '"$HOME/.local/bin/yazi-fm" "$@"' sh %f
 Icon=system-file-manager
 Terminal=false
 Type=Application

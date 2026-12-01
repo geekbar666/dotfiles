@@ -1,0 +1,9 @@
+#!/bin/sh
+# yazi file manager in foot. Picks footclient vs foot up front, never `footclient || foot`:
+# closing the window with Super+C makes footclient exit non-zero, which opened a second yazi.
+rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -S "$rt/foot.sock" ] || [ -S "$rt/foot-${WAYLAND_DISPLAY:-wayland-0}.sock" ]; then
+  exec footclient -a yazi yazi "$@"
+else
+  exec foot -a yazi yazi "$@"
+fi

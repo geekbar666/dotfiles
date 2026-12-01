@@ -71,7 +71,7 @@ hl.animation({ leaf = "monitorAdded", enabled = false })
 
 hl.bind(mainMod .. " + Q", hl.dsp.exec_cmd(terminal))
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("helium --new-window"))  -- Helium browser
-hl.bind(mainMod .. " + T",      hl.dsp.exec_cmd("sh -c 'footclient -a yazi yazi || foot -a yazi yazi'"))   -- yazi file manager (remove line to undo)
+hl.bind(mainMod .. " + T",      hl.dsp.exec_cmd("~/.local/bin/yazi-fm"))   -- yazi file manager (remove line to undo)
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd("ds run"))  -- Win+R style Run box
 hl.bind(mainMod .. " + D", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + C", hl.dsp.window.close())

@@ -1,0 +1,7 @@
+# Windows-Explorer-style details view (2026-12-01): details list + preview pane on the right (no parent pane).
+# Columns + clickable headers are drawn by init.lua. Delete this file + init.lua to undo.
+[mgr]
+ratio          = [ 0, 3, 2 ]
+sort_by        = "natural"
+sort_dir_first = true
+linemode       = "none"

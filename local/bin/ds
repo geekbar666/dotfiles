@@ -139,7 +139,7 @@ appmenu)        # macOS-style menus on the bar: ds appmenu app|file|edit|view|wi
             "Close Tab"*) ctrl 17 ;;
             "Close Window"*) win 'hl.dsp.window.close()' ;;
             "New Terminal"*) setsid sh -c 'footclient -N || foot' >/dev/null 2>&1 & ;;
-            "New Files"*) setsid sh -c 'footclient -a yazi yazi || foot -a yazi yazi' >/dev/null 2>&1 & ;;
+            "New Files"*) setsid "$HOME/.local/bin/yazi-fm" >/dev/null 2>&1 & ;;
         esac ;;
     edit)
         if [ $term = 1 ]; then cp="Ctrl+Shift+C"; pa="Ctrl+Shift+V"; else cp="Ctrl+C"; pa="Ctrl+V"; fi
