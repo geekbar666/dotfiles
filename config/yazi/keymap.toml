@@ -1,0 +1,5 @@
+# Enter goes into folders instead of opening them with an app (2026-12-01). Delete this file to undo.
+[mgr]
+prepend_keymap = [
+	{ on = "<Enter>", run = "plugin smart-enter", desc = "Enter folder / open file" },
+]
