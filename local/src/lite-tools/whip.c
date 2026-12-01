@@ -20,18 +20,13 @@
 /* ---------------------------------------------------------------- config (same as the Electron version) */
 #define NUM_NODES 20
 #define SEG_LEN 34.0
-/* feel (2026-11-30, graded in simulation, see vault note "Claude Whip"): 4 physics substeps per frame with the hand
- * movement spread over them (rope stretch 23% -> 4%), mass tapering from 1 at the handle to 0.3 at the tip (the tip
- * outruns the hand: 0.5x -> 1.54x hand speed), and air drag that depends on speed (keeps 98% of its speed per frame
- * when fast, 85% when slow, so swings carry through but the dangling settles). */
-#define GRAVITY 1.0           /* px/frame^2 (was 0.55; heavier, 2026-11-30: flicks still crack, drags still not) */
-#define ITERATIONS 4          /* constraint passes per substep */
-#define SUBSTEPS 4
-#define TIP_MASS 0.6          /* relative to the handle end (was 0.3: too light, it looped over the hand) */
-#define DRAG_FAST 0.94        /* speed kept per frame when moving fast ... (was 0.98: flicks looped over the top) */
-#define DRAG_SLOW 0.80        /* ... and when slow (was 0.85) */
-#define DRAG_VREF 8.0         /* px/frame where "fast" starts */
-#define CRACK_VEL 28.0        /* tip px/frame: a flick reaches ~37, a quick swing ~17, a drag ~8 */
+/* feel = exactly the original Electron app (renderer.js), restored 2026-12-01 ("feel like when I first downloaded
+ * it"): one Verlet step per frame, uniform damping 0.87 as the "air resistance", equal node masses, 6 constraint
+ * passes. The 2026-11-30 tuning (substeps, tapered mass, speed-dependent drag) is in whip.c.bak-tuned. */
+#define GRAVITY 0.72          /* px/frame^2 */
+#define ITERATIONS 6          /* constraint passes per frame (fewer = stretchier/whippier) */
+#define DAMPING 0.87          /* velocity kept per frame: makes it feel heavy */
+#define CRACK_VEL 18.0        /* tip px/frame */
 #define CRACK_FRAMES 10
 #define TYPE_GAP_MS 3000
 static const char *MESSAGES[] = {
@@ -68,38 +63,29 @@ static void init_nodes(void) {
 static void crack(double x, double y);
 typedef struct Win Win;
 static Win *target_at(double x, double y);
-static double inv_mass[NUM_NODES];
 static void physics(void) {
     if (getenv("WHIP_DEBUG")) {   /* physics steps per second, to stderr */
         static long long t0; static int n; n++;
         if (!t0) t0 = now_ms();
         if (now_ms() - t0 >= 1000) { fprintf(stderr, "physics steps/s: %d\n", n); n = 0; t0 = now_ms(); }
     }
-    if (inv_mass[1] == 0) for (int i = 1; i < NUM_NODES; i++) inv_mass[i] = 1.0 / (1.0 - (1.0 - TIP_MASS) * i / (NUM_NODES - 1));
     Node *t = &nodes[NUM_NODES - 1];
     double tx0 = t->x, ty0 = t->y;   /* tip at the start of the frame: crack speed is per frame */
-    double g = GRAVITY / (SUBSTEPS * SUBSTEPS);
-    for (int st = 1; st <= SUBSTEPS; st++) {
-        double hx = pmx + (mx - pmx) * st / SUBSTEPS, hy = pmy + (my - pmy) * st / SUBSTEPS;
-        nodes[0] = (Node){ hx, hy, hx, hy };
-        for (int i = 1; i < NUM_NODES; i++) {
-            Node *n = &nodes[i];
-            double vx = n->x - n->px, vy = n->y - n->py, v = sqrt(vx * vx + vy * vy) * SUBSTEPS;
-            double k = v / DRAG_VREF; if (k > 1) k = 1;
-            double d = pow(DRAG_SLOW + (DRAG_FAST - DRAG_SLOW) * k, 1.0 / SUBSTEPS);
-            n->px = n->x; n->py = n->y; n->x += vx * d; n->y += vy * d + g;
+    nodes[0] = (Node){ mx, my, mx, my };
+    for (int i = 1; i < NUM_NODES; i++) {
+        Node *n = &nodes[i];
+        double vx = (n->x - n->px) * DAMPING, vy = (n->y - n->py) * DAMPING;
+        n->px = n->x; n->py = n->y; n->x += vx; n->y += vy + GRAVITY;
+    }
+    for (int it = 0; it < ITERATIONS; it++) {
+        for (int i = 0; i < NUM_NODES - 1; i++) {
+            Node *a = &nodes[i], *b = &nodes[i + 1];
+            double dx = b->x - a->x, dy = b->y - a->y, dd = sqrt(dx * dx + dy * dy); if (dd < 0.001) dd = 0.001;
+            double c = (dd - SEG_LEN) / dd * 0.5;
+            if (i) { a->x += dx * c; a->y += dy * c; }
+            b->x -= dx * c; b->y -= dy * c;
         }
-        for (int it = 0; it < ITERATIONS; it++) {
-            for (int i = 0; i < NUM_NODES - 1; i++) {
-                Node *a = &nodes[i], *b = &nodes[i + 1];
-                double wa = i ? inv_mass[i] : 0, wb = inv_mass[i + 1], ws = wa + wb;
-                double dx = b->x - a->x, dy = b->y - a->y, dd = sqrt(dx * dx + dy * dy); if (dd < 0.001) dd = 0.001;
-                double c = (dd - SEG_LEN) / dd;
-                a->x += dx * c * wa / ws; a->y += dy * c * wa / ws;
-                b->x -= dx * c * wb / ws; b->y -= dy * c * wb / ws;
-            }
-            nodes[0].x = hx; nodes[0].y = hy;
-        }
+        nodes[0].x = mx; nodes[0].y = my;
     }
     pmx = mx; pmy = my;
     double tvx = t->x - tx0, tvy = t->y - ty0, speed = sqrt(tvx * tvx + tvy * tvy);
@@ -147,7 +133,7 @@ static void line(double ax, double ay, double bx, double by, double w, int round
     poly(xy, 4, src);
     if (round) { circle(ax, ay, w / 2, src); circle(bx, by, w / 2, src); }
 }
-static double node_r(int i) { double t = (double)i / (NUM_NODES - 1); return 7.5 * (1 - t) + 1.1 * t; }   /* thicker = heavier (was 5.5 .. 0.8) */
+static double node_r(int i) { double t = (double)i / (NUM_NODES - 1); return 5.5 * (1 - t) + 0.8 * t; }
 
 static void draw_whip(void) {
     /* rope: outline pass, then fill + highlight (cartoon style) */
@@ -158,7 +144,7 @@ static void draw_whip(void) {
             double ra = node_r(i), rb = node_r(i + 1);
             double dx = b->x - a->x, dy = b->y - a->y, l = sqrt(dx * dx + dy * dy); if (l < 1) l = 1;
             double nx = -dy / l, ny = dx / l;
-            double ora = pass ? ra : ra + 2.6, orb = pass ? rb : rb + 2.6;
+            double ora = pass ? ra : ra + 2.2, orb = pass ? rb : rb + 2.2;
             double q[8] = { a->x + nx * ora, a->y + ny * ora, b->x + nx * orb, b->y + ny * orb,
                             b->x - nx * orb, b->y - ny * orb, a->x - nx * ora, a->y - ny * ora };
             if (!pass) { poly(q, 4, outline); circle(b->x, b->y, orb, outline); continue; }
@@ -177,12 +163,12 @@ static void draw_whip(void) {
     ux /= ul; uy /= ul;
     double x = nodes[0].x, y = nodes[0].y, hx = x - ux * 32, hy = y - uy * 32;
     pixman_image_t *c;
-    c = solid(20, 8, 0, 0.92); line(hx, hy, x, y, 21, 1, c); pixman_image_unref(c);
-    c = solid(0x9a, 0x4e, 0x18, 1); line(hx, hy, x, y, 15, 1, c); pixman_image_unref(c);
+    c = solid(20, 8, 0, 0.92); line(hx, hy, x, y, 16, 1, c); pixman_image_unref(c);
+    c = solid(0x9a, 0x4e, 0x18, 1); line(hx, hy, x, y, 11, 1, c); pixman_image_unref(c);
     for (int i = 0; i < 4; i++) {
         double t = (i + 1) / 5.0;
         c = i % 2 ? solid(0x8b, 0x4a, 0x18, 1) : solid(0x1a, 0x0a, 0x02, 1);
-        circle(hx + ux * 32 * t, hy + uy * 32 * t, 7.5, c); pixman_image_unref(c);
+        circle(hx + ux * 32 * t, hy + uy * 32 * t, 5.5, c); pixman_image_unref(c);
     }
     c = solid(0x1a, 0x0a, 0x02, 1); circle(hx, hy, 6, c); pixman_image_unref(c);
     c = solid(0xc8, 0x7a, 0x30, 1); circle(hx, hy, 3.5, c); pixman_image_unref(c);
