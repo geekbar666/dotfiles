@@ -5,3 +5,14 @@ ratio          = [ 0, 3, 2 ]
 sort_by        = "natural"
 sort_dir_first = true
 linemode       = "none"
+
+# Enter runs programs like Explorer (2026-12-01): Windows programs via Wine (started from their own folder), AppImages directly.
+[opener]
+wine    = [ { run = 'cd %d1 && wine %s1', orphan = true, desc = "Run with Wine" } ]
+program = [ { run = '%s1', orphan = true, desc = "Run" } ]
+
+[open]
+prepend_rules = [
+	{ url = "*.{exe,EXE,msi,MSI,bat,BAT}", use = [ "wine", "reveal" ] },
+	{ url = "*.{AppImage,appimage}", use = [ "program", "reveal" ] },
+]
