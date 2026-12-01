@@ -318,6 +318,7 @@ static void type_message(const char *addr) {   /* in a child: Esc (interrupt), t
     const char *msg = MESSAGES[i];
     pid_t p = fork(); if (p) return;
     send_key(addr, "", "Escape");
+    usleep(200000);   /* let the interrupt land before typing (2026-12-01) */
     for (const char *c = msg; *c; c++) {
         char k[2] = { (char)tolower((unsigned char)*c), 0 };
         if (isalnum((unsigned char)*c)) send_key(addr, isupper((unsigned char)*c) ? "SHIFT" : "", k);
@@ -329,6 +330,9 @@ static void type_message(const char *addr) {   /* in a child: Esc (interrupt), t
             case '-': send_key(addr, "", "minus"); break;
         }
     }
+    /* pause so Claude Code doesn't treat the burst + Enter as one paste: messages were piling up on one line
+     * instead of each being sent (2026-12-01) */
+    usleep(250000);
     send_key(addr, "", "Return");
     _exit(0);
 }
