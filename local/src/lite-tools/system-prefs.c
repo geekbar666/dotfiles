@@ -13,13 +13,13 @@ static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1
 
 /* ------------------------------------------------------------------ prefs */
 enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
-       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARDELAY, P_BARSLIDE, NP };
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, NP };
 static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
-    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barDelayMs", "barSlideWs" };
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim" };
 enum { PT_INT, PT_FLOAT, PT_BOOL };
 static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
-    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL };
-static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 250, 1 };
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0 };
 static Str extra;   /* keys we don't know, kept as raw JSON text */
 
 static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -140,7 +140,7 @@ static void apply_pref(int k) {
     case P_NIGHTON: case P_NIGHTTEMP: apply_night(); break;
     case P_CLOCK24: case P_SHOWDATE: case P_SHOWSEC: case P_BATPCT: apply_bar(); break;
     case P_BARFONT: apply_bar_font(); break;
-    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARDELAY: case P_BARSLIDE: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
+    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
     case P_LOCKMIN: case P_SCREENOFF: apply_idle(); break;
     default: apply_input();
     }
@@ -190,6 +190,7 @@ static Item range(Item i, double lo, double hi, double st) { i.lo = lo; i.hi = h
 static Section sec(const char *name, int n, Item *src) { Section s = { name, xmalloc(sizeof(Item) * (n ? n : 1)), n }; memcpy(s.it, src, sizeof(Item) * n); return s; }
 #define SEC(name, ...) do { Item _t[] = { __VA_ARGS__ }; S[NS++] = sec(name, sizeof _t / sizeof *_t, _t); } while (0)
 static const double LOCKS[] = { 0, 5, 10, 15, 30, 60 }, OFFS[] = { 0, 5, 10, 11, 15, 30, 60 };
+static char *BANIMS[] = { "Window", "Offset" };   /* index = barAnim in prefs.json */
 static char *PMODES[] = { "power-saver", "balanced", "performance" };
 
 static void build(void) {
@@ -226,13 +227,13 @@ static void build(void) {
     SEC("Appearance", th, PICK("Background", "bg", A_PICK_BG, "The blacks."), PICK("Text", "fg", A_PICK_FG, "The whites: main text."),
         PICK("Soft text", "soft", A_PICK_SOFT, "Secondary text."), PICK("Dim", "dim", A_PICK_DIM, "Frames, hints, greyed text."),
         PICK("Lines", "line", A_PICK_LINE, "Borders and muted icons."));
+    Item banim = pref("Animation", T_ENUM, P_BARANIM, "How the bar comes back (with Hide with tiled windows). Window: it slides in with the desktop you switch to, like part of it. Offset: it appears once the desktop switch animation has finished. Either way it disappears instantly when a tiled window takes the desktop."); banim.opts = BANIMS; banim.nopts = 2;
     SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
         range(pref("Opacity (%)", T_INT, P_BAROPACITY, "How solid the menu bar background is. 0 = fully transparent (text and icons stay solid), 100 = solid."), 0, 100, 10),
         pref("Hide with tiled windows", T_BOOL, P_BARAUTOHIDE, "Hide the menu bar while the current desktop has a tiled window; it comes back on an empty desktop. Floating windows and popups don't count."),
-        range(pref("Delay (ms)", T_INT, P_BARDELAY, "How long the bar waits before sliding away when a tiled window opens, or back when the last one closes. Desktop switches don't wait."), 0, 2000, 50),
-        pref("Slide with desktops", T_BOOL, P_BARSLIDE, "Switching desktops slides the bar sideways with the desktop it belongs to. Off = it slides up/down instead."),
+        banim,
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
     SEC("Notifications", live("Do Not Disturb", T_BOOL, "test -e ~/.local/state/lite/dnd && echo do-not-disturb", G_DND, S_DND, "Hide notifications."),
         act("Clear all", A_CLEARNOTIF, "Dismiss every notification."));
@@ -268,7 +269,9 @@ static void parse(Item *it, char *o) {
     it->v = v;
 }
 static int value_of(Item *it, Val *out) {   /* 1 = known; starts a background refresh when stale */
-    if (it->pref >= 0) { out->ok = 1; out->n = P[it->pref]; out->s[0] = 0; return 1; }
+    if (it->pref >= 0) { out->ok = 1; out->n = P[it->pref]; out->s[0] = 0;
+        if (it->type == T_ENUM && !it->nnopt && it->nopts) { int i = (int)out->n; i = i < 0 ? 0 : i >= it->nopts ? it->nopts - 1 : i; snapf(out->s, sizeof out->s, "%s", it->opts[i]); }
+        return 1; }
     if (!it->get) return 0;
     if (it->job.done) { it->job.done = 0; parse(it, it->job.out.s); it->t = now_ms(); }
     if (!it->job.active && (!it->v.ok || now_ms() - it->t > 3000)) JOB(&it->job, "sh", "-c", (char *)it->get);
@@ -297,7 +300,7 @@ static Val value_at(Item *it, int i) {
     Val v = { .ok = 1 };
     switch (it->type) {
     case T_BOOL: v.n = i == 0; break;
-    case T_ENUM: if (it->nnopt) v.n = it->nopt[i]; else snapf(v.s, sizeof v.s, "%s", it->opts[i]); break;
+    case T_ENUM: if (it->nnopt) v.n = it->nopt[i]; else { snapf(v.s, sizeof v.s, "%s", it->opts[i]); v.n = i; } break;
     case T_INT: v.n = (int)(it->lo + i * it->st + 0.5); break;
     case T_FLOAT: v.n = ((long)((it->lo + i * it->st) * 1000 + (it->lo + i * it->st >= 0 ? 0.5 : -0.5))) / 1000.0; break;
     }

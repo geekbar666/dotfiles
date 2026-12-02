@@ -65,17 +65,19 @@ static int bar_alpha = 255;
  * (SIGUSR1) still hides/shows it by hand on top of that. Checked on Hyprland window/workspace events. */
 static int bar_autohide, tiled_here;
 static void bar_update(void);
-/* bar animation (2026-12-02): switching desktops slides the bar sideways together with the workspace (Hyprland's own
- * workspaces animation: its speed and bezier are read from `hyprctl animations`), so it looks like part of the desktop
- * it leaves / arrives with. A tiled window opening or the last one closing slides it up out of view / back down after
- * "barDelayMs" (prefs.json, Menu Bar › Delay). "barSlideWs": false = always the up/down slide. Hyprland's own layer
- * animation is off for the bar (layer rule in hyprland.lua), so the two don't fight. */
+/* bar animation (2026-12-02, reworked): "barAnim" in prefs.json (Menu Bar › Animation), one of two:
+ *   0 Window: switching from a desktop with a tiled window to one without slides the bar in sideways together with
+ *     the workspace (Hyprland's workspaces animation: speed + bezier read from `hyprctl animations`), as if it were
+ *     part of that desktop.
+ *   1 Offset: the bar appears once that animation has finished (waits its duration, then shows).
+ * Either way the bar disappears instantly when a tiled window takes the desktop (switch or window opened), and comes
+ * back instantly (Window) or after the same wait (Offset) when the last tiled window closes. Hyprland's own layer
+ * animation is off for the bar (layer rule in hyprland.lua), so they don't fight. */
 enum { AN_NONE, AN_IN, AN_OUT };
 static int anim, anim_mv;                  /* anim_mv: 0 = up/down, -1 = content moves left, +1 = right */
 static long long anim_t0, pend_at; static int anim_ms;
 static int ws_ms = 800, ws_horiz = 1; static double bz[4] = { 0, .75, .15, 1 };
-static int bar_delay_ms = 250, bar_slide_ws = 1, cur_ws, ws_mv;
-#define VSLIDE_MS 300
+static int bar_anim, cur_ws, ws_mv;   /* bar_anim: 0 Window, 1 Offset */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
 #define C_GREY    th_line
@@ -736,9 +738,8 @@ static void settings_load(void) {
         char *o = strstr(t, "\"barOpacity\":");
         if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
         if ((o = strstr(t, "\"barAutoHide\":"))) { o += 14; while (*o == ' ') o++; bar_autohide = !strncmp(o, "true", 4); }
-        bar_delay_ms = 250; bar_slide_ws = 1;
-        if ((o = strstr(t, "\"barDelayMs\":"))) { int d = atoi(o + 13); bar_delay_ms = d < 0 ? 0 : d > 5000 ? 5000 : d; }
-        if ((o = strstr(t, "\"barSlideWs\":"))) { o += 13; while (*o == ' ') o++; bar_slide_ws = strncmp(o, "false", 5) != 0; }
+        bar_anim = 0;
+        if ((o = strstr(t, "\"barAnim\":"))) bar_anim = atoi(o + 10) == 1;
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -1982,22 +1983,15 @@ static void surf_destroy(void) {
 }
 
 /* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
- * (slide sideways with it, right away); otherwise up/down after bar_delay_ms unless now_ is set. */
+ * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 static void bar_update_ex(int mv, int now_) {
-    int want = visible && !(bar_autohide && tiled_here), cur = surf && anim != AN_OUT;
-    if (want == cur) { pend_at = 0; return; }
-    if (!mv && !now_ && bar_delay_ms > 0) { if (!pend_at) pend_at = now_ms() + bar_delay_ms; return; }
-    pend_at = 0;
-    if (mv && !(bar_slide_ws && ws_horiz && ws_ms > 0)) mv = 0;
-    anim_mv = mv; anim_ms = mv ? ws_ms : VSLIDE_MS; anim_t0 = now_ms();
-    if (want) {
-        if (!surf) surf_create();
-        else { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, BAR_H); wl_surface_commit(surf); }
-        anim = anim_ms > 0 ? AN_IN : AN_NONE;
-    } else {
-        zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);   /* windows take the strip now */
-        if (anim_ms > 0) anim = AN_OUT; else { anim = AN_NONE; surf_destroy(); }
-    }
+    int want = visible && !(bar_autohide && tiled_here), cur = surf != NULL;
+    if (!want) pend_at = 0;
+    if (want == cur) { if (want) pend_at = 0; return; }
+    if (!want) { anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
+    if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = now_ms() + ws_ms; return; }   /* Offset: wait */
+    pend_at = 0; surf_create(); anim = AN_NONE;
+    if (bar_anim == 0 && mv && ws_horiz && ws_ms > 0) { anim = AN_IN; anim_mv = mv; anim_ms = ws_ms; anim_t0 = now_ms(); }   /* Window: slide in */
     need_draw = 1;
 }
 static void bar_update(void) { bar_update_ex(0, 1); }
