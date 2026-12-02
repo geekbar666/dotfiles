@@ -14,8 +14,8 @@ hl.on("hyprland.start", function()
     -- video wallpaper: 1080p30 H.264, hardware-decoded (VA-API), muted, looping.
     -- wallpaper-autopause pauses it while the visible workspace has a tiled window (floating-only keeps it playing)
     -- disabled: plain black background instead (see misc.background_color)
-    -- hl.exec_cmd("mpvpaper -o 'no-audio loop hwdec=auto panscan=1.0 input-ipc-server=/run/user/1000/mpvpaper.sock' '*' /home/ethan/Pictures/Wallpapers/spinning-apple/apple-1080p-h264.mp4")
-    -- hl.exec_cmd("/home/ethan/.local/bin/wallpaper-autopause")
+    -- hl.exec_cmd("mpvpaper -o 'no-audio loop hwdec=auto panscan=1.0 input-ipc-server=$XDG_RUNTIME_DIR/mpvpaper.sock' '*' ~/Pictures/Wallpapers/spinning-apple/apple-1080p-h264.mp4")
+    -- hl.exec_cmd("~/.local/bin/wallpaper-autopause")
 end)
 
 hl.config({
@@ -128,7 +128,7 @@ hl.bind(mainMod .. " + period", hl.dsp.exec_cmd("ds emoji"))
 hl.bind(mainMod .. " + SPACE",  hl.dsp.exec_cmd("ds bar-toggle"))   -- hide / show the top bar
 hl.bind(mainMod .. " + SHIFT + SPACE", hl.dsp.exec_cmd("ds launcher"))
 hl.bind("ALT + TAB",            hl.dsp.exec_cmd("ds switcher"))
-hl.bind(mainMod .. " + TAB",       hl.dsp.exec_cmd("/home/ethan/.local/bin/claudewhip"))   -- toggle the claude-whip overlay (2026-11-30); Tab also puts it away
+hl.bind(mainMod .. " + TAB",       hl.dsp.exec_cmd("~/.local/bin/claudewhip"))   -- toggle the claude-whip overlay (2026-11-30); Tab also puts it away
 hl.bind("CTRL + ALT + W",       hl.dsp.exec_cmd("ds wallpapers"))
 hl.bind("Print",                hl.dsp.exec_cmd("ds screenshot"))
 hl.bind(mainMod .. " + L",      hl.dsp.exec_cmd("ds lock"))
