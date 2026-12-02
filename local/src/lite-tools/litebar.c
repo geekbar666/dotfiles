@@ -2039,6 +2039,8 @@ static void surf_destroy(void) {
 
 /* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
+/* the bar is going away: its popups (Settings, Wi-Fi, tray menus... every ds-popup window) and hover panel go too */
+static void bar_hiding(void) { spawn("dsh close"); tip_hide(); tip_kind = -1; }
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "%lld update mv=%d now=%d vis=%d tiled=%d presumed_hide=%d surf=%d anim=%d pend=%d\n", t % 100000, mv, now_, visible, tiled_here, presumed_hide, surf != NULL, anim, pend_at != 0);
@@ -2049,6 +2051,7 @@ static void bar_update_ex(int mv, int now_) {
         if (mv && ws_ms > 0) {
             switch_until = pend_at = t + ws_ms;
             if (surf && anim != AN_OUT) {
+                bar_hiding();
                 if (ws_dxf || ws_dyf || ws_fade) {   /* away with its desktop: same motion as Hyprland's switch */
                     anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
                     anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
@@ -2064,7 +2067,7 @@ static void bar_update_ex(int mv, int now_) {
         anim = AN_IN; anim_t0 = t - (anim_ms - el); pend_at = 0; need_draw = 1; return; }
     if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
     if (!want) {   /* hide: a desktop switch takes it instantly; otherwise the appear animation backwards (2026-12-02) */
-        pend_at = 0;
+        pend_at = 0; bar_hiding();
         if (!mv && bar_appear && bar_appear_ms > 0) {
             long long el = anim == AN_IN ? t - anim_t0 : anim_ms;   /* closing while still appearing: reverse from there */
             anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
