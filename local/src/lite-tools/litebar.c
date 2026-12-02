@@ -2041,6 +2041,7 @@ static void surf_destroy(void) {
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
+    if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "%lld update mv=%d now=%d vis=%d tiled=%d presumed_hide=%d surf=%d anim=%d pend=%d\n", t % 100000, mv, now_, visible, tiled_here, presumed_hide, surf != NULL, anim, pend_at != 0);
     if (bar_presumed && !now_) {
         /* the desktop we switch to never gets a bar while the switch plays: a bar that was up slides out with the
          * desktop it belongs to (like one of its windows) and is removed when the switch is done; then the bar is
@@ -2058,9 +2059,23 @@ static void bar_update_ex(int mv, int now_) {
         if (switch_until && t < switch_until) { pend_at = switch_until; return; }
     }
     int want = visible && !(bar_autohide && tiled_here) && !(bar_autohide && presumed_hide), cur = surf && anim != AN_OUT;
-    if (want && surf && anim == AN_OUT) { anim = AN_NONE; pend_at = 0; need_draw = 1; return; }   /* keep it after all */
+    if (want && surf && anim == AN_OUT) {   /* wanted again while leaving: turn around from where it is */
+        long long el = t - anim_t0; if (el > anim_ms) el = anim_ms;
+        anim = AN_IN; anim_t0 = t - (anim_ms - el); pend_at = 0; need_draw = 1; return; }
     if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
-    if (!want) { pend_at = 0; anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
+    if (!want) {   /* hide: a desktop switch takes it instantly; otherwise the appear animation backwards (2026-12-02) */
+        pend_at = 0;
+        if (!mv && bar_appear && bar_appear_ms > 0) {
+            long long el = anim == AN_IN ? t - anim_t0 : anim_ms;   /* closing while still appearing: reverse from there */
+            anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
+            anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms;
+            if (el > anim_ms) el = anim_ms;
+            anim = AN_OUT; anim_t0 = t - (anim_ms - el); need_draw = 1;
+            zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);   /* windows take the strip now */
+            return;
+        }
+        anim = AN_NONE; surf_destroy(); return;
+    }
     if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
     pend_at = 0; surf_create(); anim = AN_NONE; anim_fade = 0;
     if (bar_anim == 0 && mv && ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {   /* Window: in with the new desktop, from the other side */
@@ -2173,7 +2188,9 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (f[isig].revents & POLLIN) {
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
-            if (si.ssi_signo == SIGUSR1) { if (visible && presumed_hide && !surf) presumed_hide = 0; else visible = !visible; bar_update(); }
+            if (si.ssi_signo == SIGUSR1) {   /* Super+Space: hide what's shown, show what isn't */
+                if (surf && anim != AN_OUT) visible = 0; else { visible = 1; presumed_hide = 0; }
+                bar_update_ex(0, 1); }
             else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; prev_tiled = tiled_here; if (!bar_presumed) presumed_hide = 0; bar_update();
                 if (lsurf) { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H); wl_surface_commit(surf); } notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
