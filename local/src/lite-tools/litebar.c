@@ -57,6 +57,9 @@
  * Defaults = the Black theme. bg = blacks, fg = whites, soft = secondary text, dim = frames, line = muted icons. */
 static uint32_t th_bg = 0x000000, th_fg = 0xe6e6e6, th_soft = 0xb3b3b3, th_dim = 0x808080, th_line = 0x4d4d4d, th_bright = 0xffffff;
 #define C_FG      th_fg
+/* bar opacity (2026-12-02): "barOpacity" 0-100 in ~/.config/lite/prefs.json (System Preferences › Menu Bar), re-read on
+ * SIGUSR2. Only the bar background goes see-through; text, icons and hover highlights stay solid. */
+static int bar_alpha = 255;
 #define C_GREY    th_line
 #define C_DIM     th_dim
 #define TIP_DELAY 300   /* ms of hovering before the panel shows */
@@ -202,6 +205,11 @@ static void fill(pixman_image_t *dst, int x, int y, int w, int h, uint32_t rgb) 
     pixman_box32_t b = { x, y, x + w, y + h };
     pixman_image_fill_boxes(PIXMAN_OP_SRC, dst, &c, 1, &b);
 }
+static void fill_a(pixman_image_t *dst, int x, int y, int w, int h, uint32_t rgb, int a) {   /* premultiplied */
+    pixman_color_t c = { ((rgb >> 16) & 0xff) * a / 255 * 0x101, ((rgb >> 8) & 0xff) * a / 255 * 0x101, (rgb & 0xff) * a / 255 * 0x101, a * 0x101 };
+    pixman_box32_t b = { x, y, x + w, y + h };
+    pixman_image_fill_boxes(PIXMAN_OP_SRC, dst, &c, 1, &b);
+}
 static int utf8_next(const char **s) {
     const unsigned char *p = (const unsigned char *)*s; int c = *p, n = 0;
     if (c < 0x80) n = 0; else if ((c & 0xe0) == 0xc0) { c &= 0x1f; n = 1; }
@@ -247,10 +255,10 @@ static Buf *get_buf(int w) {
         if (fd < 0 || ftruncate(fd, b->size) < 0) { perror("memfd"); exit(1); }
         b->data = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, b->size);
-        b->wb = wl_shm_pool_create_buffer(pool, 0, w, BAR_H, stride, WL_SHM_FORMAT_XRGB8888);
+        b->wb = wl_shm_pool_create_buffer(pool, 0, w, BAR_H, stride, WL_SHM_FORMAT_ARGB8888);   /* alpha: barOpacity */
         wl_shm_pool_destroy(pool); close(fd);
         wl_buffer_add_listener(b->wb, &buf_lis, b);
-        b->img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, BAR_H, b->data, stride);
+        b->img = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, BAR_H, b->data, stride);
         return b;
     }
     return NULL;
@@ -285,7 +293,7 @@ static void draw(void) {
     if (!b) { need_draw = 1; return; }   /* both busy: try again on release */
     need_draw = 0;
     pixman_image_t *img = b->img;
-    fill(img, 0, 0, bar_w, BAR_H, th_bg);
+    fill_a(img, 0, 0, bar_w, BAR_H, th_bg, bar_alpha);
     nareas = 0;
 
     /* left */
@@ -685,6 +693,13 @@ static void settings_load(void) {
             if (!f || (end && f > end)) continue;
             px = atoi(f + 10); break;
         }
+        free(t);
+    }
+    snprintf(path, sizeof path, "%s/.config/lite/prefs.json", home);
+    bar_alpha = 255;
+    if ((t = slurp(path))) {
+        char *o = strstr(t, "\"barOpacity\":");
+        if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -1453,7 +1468,7 @@ static int m_notify(sd_bus_message *m, void *ud, sd_bus_error *e) {
 
     notif_record(appb, sumb, bodyb);   /* the bell's history */
     int critical = urgency >= 2;
-    /* no app icons on the pop-ups (2026-11-30, Ethan's choice): text only */
+    /* no app icons on the pop-ups (2026-11-30, user's choice): text only */
     if (img) { pixman_image_unref(img); img = NULL; }
     (void)ipath;
 

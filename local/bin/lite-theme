@@ -8,6 +8,9 @@
   lite-theme color ROLE HEX    change one colour: copies the active theme into "Custom" and switches to it
   lite-theme pick ROLE         colour picker (zenity) for one colour, then like `color`
   lite-theme apply             re-apply the active theme
+  lite-theme preview ROLE HEX  try a colour: like `color` but only theme.conf + the live parts (open terminals, litebar);
+                               the picker in System Preferences runs it while you move, Enter = `color`, Esc = restore + `live`
+  lite-theme live              re-apply only the live parts from theme.conf (open terminals, litebar)
 
 Roles: bg = the blacks, fg = the whites (main text), soft = secondary text, dim = frames/hints, line = borders.
 Applies to: foot (config + every open window, live), new footclient windows (~/.local/bin/footclient wrapper),
@@ -191,6 +194,21 @@ def set_theme(name):
     write(CUR, t); apply(t)
 
 
+def live(t):
+    live_terminals(full(t))
+    subprocess.run(['pkill', '-USR2', '-x', 'litebar'])
+
+
+def preview(role, hexv):
+    hexv = hexv.strip().lstrip('#').lower()
+    if role not in ROLES or not re.fullmatch(r'[0-9a-f]{6}', hexv):
+        sys.exit(f'usage: lite-theme preview {"|".join(ROLES)} RRGGBB')
+    t = current(); t[role] = hexv; t['name'] = 'Custom'
+    for dep in {'fg': ('bright', 'hover'), 'bg': ('hover',), 'line': ('border',)}.get(role, ()):
+        t.pop(dep, None)
+    write(CUR, t); live(t)
+
+
 def set_color(role, hexv):
     hexv = hexv.strip().lstrip('#').lower()
     m = re.fullmatch(r'rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*[\d.]+)?\)', hexv)   # zenity prints rgb(r,g,b)
@@ -231,6 +249,10 @@ def main():
         set_color(a[1], a[2])
     elif c == 'pick' and len(a) == 2:
         pick(a[1])
+    elif c == 'preview' and len(a) == 3:
+        preview(a[1], a[2])
+    elif c == 'live':
+        live(current())
     elif c == 'apply':
         apply(current())
     else:

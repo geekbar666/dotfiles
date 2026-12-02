@@ -13,13 +13,13 @@ static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1
 
 /* ------------------------------------------------------------------ prefs */
 enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
-       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, NP };
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, NP };
 static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
-    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont" };
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity" };
 enum { PT_INT, PT_FLOAT, PT_BOOL };
 static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
-    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT };
-static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15 };
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100 };
 static Str extra;   /* keys we don't know, kept as raw JSON text */
 
 static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -140,6 +140,7 @@ static void apply_pref(int k) {
     case P_NIGHTON: case P_NIGHTTEMP: apply_night(); break;
     case P_CLOCK24: case P_SHOWDATE: case P_SHOWSEC: case P_BATPCT: apply_bar(); break;
     case P_BARFONT: apply_bar_font(); break;
+    case P_BAROPACITY: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
     case P_LOCKMIN: case P_SCREENOFF: apply_idle(); break;
     default: apply_input();
     }
@@ -228,6 +229,7 @@ static void build(void) {
     SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
+        range(pref("Opacity (%)", T_INT, P_BAROPACITY, "How solid the menu bar background is. 0 = fully transparent (text and icons stay solid), 100 = solid."), 0, 100, 10),
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
     SEC("Notifications", live("Do Not Disturb", T_BOOL, "test -e ~/.local/state/lite/dnd && echo do-not-disturb", G_DND, S_DND, "Hide notifications."),
         act("Clear all", A_CLEARNOTIF, "Dismiss every notification."));
@@ -505,6 +507,23 @@ static int wall_preview(Item *it, int x, int wd, int top, int hgt) {
 static struct { int on, sid; const char *role, *label; double h, s, v; unsigned old; int hex; char hb[8]; int hn;
                 int sx, sy, sw, sh, hx, hy, hw, gx, gy, gw; } pk;
 static Str pk_ov;
+/* live preview (2026-12-02): the colour is applied to the desktop while you move (lite-theme preview, one at a time,
+ * the newest colour wins); Enter keeps it (lite-theme color), Esc/Backspace puts theme.conf back as it was when the
+ * picker opened (pk_snap) and re-applies it (lite-theme live). Closing the window while picking also reverts. */
+static Job pvjob; static char pv_sent[8]; static char *pk_snap;
+static void pv_wait(void) {   /* let a running preview finish (it writes theme.conf + terminal colours) */
+    while (pvjob.active) { struct pollfd pf = { pvjob.fd, POLLIN, 0 }; poll(&pf, 1, 200); job_read(&pvjob); }
+}
+static void pv_pump(void);
+static void pk_revert(void) {
+    if (!pk_snap) return;
+    pv_wait();
+    char p[1100]; snapf(p, sizeof p, "%s/.config/lite/theme.conf", HOME_);
+    spit(p, pk_snap); free(pk_snap); pk_snap = NULL;
+    free(RUN(0, 15000, NULL, "lite-theme", "live"));
+    lt_theme_load();
+    for (int s2 = 0; s2 < NS; s2++) for (int i = 0; i < S[s2].n; i++) if (S[s2].it[i].gid == G_TEXT) S[s2].it[i].t = 0;
+}
 static unsigned th_hex(const char *role) {   /* a colour of the active theme */
     char p[1100]; snapf(p, sizeof p, "%s/.config/lite/theme.conf", HOME_);
     char *t = slurp(p); unsigned c = 0; size_t rl = strlen(role);
@@ -535,9 +554,11 @@ static void picker_open(Item *it) {
     const char *lbl; const char *role = pk_role(it->sid, &lbl); if (!role) return;
     memset(&pk, 0, sizeof pk); pk.on = 1; pk.sid = it->sid; pk.role = role; pk.label = lbl;
     pk.old = th_hex(role); pk.h = 210; rgb_hsv(pk.old, &pk.h, &pk.s, &pk.v);
+    char p[1100]; snapf(p, sizeof p, "%s/.config/lite/theme.conf", HOME_);
+    free(pk_snap); pk_snap = slurp(p); snapf(pv_sent, sizeof pv_sent, "%06x", pk.old);
     wrs("\033[?1002h\033[?1006h"); tui_mouse = 1;   /* clicks + drags while the picker is open */
 }
-static void picker_close(void) { pk.on = 0; wrs("\033[?1002l\033[?1006l"); tui_mouse = 0; }
+static void picker_close(void) { pk_revert(); pk.on = 0; wrs("\033[?1002l\033[?1006l"); tui_mouse = 0; }
 static void ov_fgbg(Str *o, unsigned f, unsigned b) { sprintf_(o, "\033[0;38;2;%u;%u;%u;48;2;%u;%u;%u", f >> 16, f >> 8 & 255, f & 255, b >> 16, b >> 8 & 255, b & 255); sputs(o, "m"); }
 static void picker_draw(int x, int wd, int top, int hgt) {
     unsigned nw = hsv_rgb(pk.h, pk.s, pk.v);
@@ -591,17 +612,25 @@ static void picker_draw(int x, int wd, int top, int hgt) {
     putn(y++, x + 1, "←↑↓→ shade (HJKL fine)", A_GREY, wd - 1);
     putn(y++, x + 1, "[ ] hue (hold = faster)  { } jump", A_GREY, wd - 1);
     putn(y++, x + 1, "type hex (ffffff)   w white   mouse", A_GREY, wd - 1);
-    putn(y++, x + 1, "Enter apply   Esc cancel", A_GREY, wd - 1);
+    putn(y++, x + 1, "Enter keep   Esc revert", A_GREY, wd - 1);
     lt_ov = pk_ov.s; lt_ov_y = 0; lt_ov_x = 0;   /* the overlay carries its own positions */
 }
 static void picker_apply(void) {
     char hx[8]; snapf(hx, sizeof hx, "%06x", hsv_rgb(pk.h, pk.s, pk.v));
+    pv_wait(); free(pk_snap); pk_snap = NULL;   /* keep it: no revert */
     free(RUN(0, 15000, NULL, "lite-theme", "color", (char *)pk.role, hx));
     lt_theme_load();
     for (int s2 = 0; s2 < NS; s2++) for (int i = 0; i < S[s2].n; i++) if (S[s2].it[i].gid == G_TEXT) S[s2].it[i].t = 0;
     snapf(msg, sizeof msg, "%s → #%s (Custom theme)", pk.label, hx);
     picker_close();
 }
+static void pv_pump(void) {   /* start a preview of the current colour if it changed and none is running */
+    if (!pk.on || pvjob.active) return;
+    char hx[8]; snapf(hx, sizeof hx, "%06x", hsv_rgb(pk.h, pk.s, pk.v));
+    if (!strcmp(hx, pv_sent)) return;
+    if (JOB(&pvjob, "lite-theme", "preview", (char *)pk.role, hx)) memcpy(pv_sent, hx, 8);
+}
+static void pk_atexit(void) { if (pk.on) pk_revert(); }
 static void picker_key(int k) {
     double cs = pk.sw > 1 ? 1.0 / (pk.sw - 1) : .05, cv = pk.sh > 0 ? 1.0 / (2 * pk.sh - 1) : .05;
     if (pk.hex) {   /* typing a hex code */
@@ -775,7 +804,9 @@ int main(int argc, char **argv) {
     if (argc > 1) for (int i = 0; i < NS; i++) if (!strcasecmp(S[i].name, argv[1])) { curs[0] = i; level = S[i].n ? 1 : 0; }
     tui_begin(0);
     int pending_g = 0;
+    atexit(pk_atexit);
     for (;;) {
+        pv_pump();
         draw();
         int k = tui_key(1000);
         if (k == K_NONE || k == K_JOB || k == K_RESIZE) continue;
