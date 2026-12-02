@@ -94,6 +94,9 @@ static int presumed_hide, prev_tiled;
  * last tiled window closing, start-up, after an Offset wait). "barAppear": 0 none, 1 fade, 2 slide down from the top
  * (like the bar popups); "barAppearMs" duration. Hyprland's default bezier. */
 static int bar_appear = 2, bar_appear_ms = 250, bar_appear_lin, anim_fade;
+/* "barPopHalf": with popups open, they and the bar each take half the close time, so the whole close lasts as long as
+ * the bar closing alone */
+static int bar_pop_half;
 #define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
@@ -770,6 +773,7 @@ static void settings_load(void) {
         if ((o = strstr(t, "\"barAppear\":"))) { int v = atoi(o + 12); bar_appear = v < 0 || v > 2 ? 2 : v; }
         if ((o = strstr(t, "\"barAppearMs\":"))) { int v = atoi(o + 14); bar_appear_ms = v < 0 ? 0 : v > 3000 ? 3000 : v; }
         bar_appear_lin = (o = strstr(t, "\"barAppearCurve\":")) && atoi(o + 17) == 1;
+        bar_pop_half = (o = strstr(t, "\"barPopHalf\":")) && (o += 13, strncmp(o + strspn(o, " "), "true", 4) == 0);
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -2041,13 +2045,14 @@ static void surf_destroy(void) {
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 /* the bar is going away: its popups (Settings, Wi-Fi, tray menus... every ds-popup window) and hover panel go too */
 static void pop_close(void) {   /* popups slide up in the bar's own close time */
-    char c[64]; snprintf(c, sizeof c, "dsh close %d", bar_appear && bar_appear_ms > 0 ? bar_appear_ms : 230); spawn(c);
+    int ms = bar_appear && bar_appear_ms > 0 ? bar_appear_ms : 230; if (bar_pop_half) ms = ms / 2 > 0 ? ms / 2 : 1;
+    char c[64]; snprintf(c, sizeof c, "dsh close %d", ms); spawn(c);
 }
 static void bar_hiding(void) { pop_close(); tip_hide(); tip_kind = -1; }
 /* popups first, then the bar (2026-12-02): when the bar closes on the same desktop and popups are open, they're asked
  * to close (they slide up behind the bar) and the bar waits until they're gone (at most POPWAIT_MS) */
 #define POPWAIT_MS 1500
-static long long popwait_until; static int pop_force;
+static long long popwait_until; static int pop_force, pop_waited;   /* pop_waited: this close waited for popups */
 static int popups_exist(void) { char *c = hypr_ask("j/clients"); int r = c && strstr(c, "\"class\": \"ds-popup\"") != NULL; free(c); return r; }
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
@@ -2073,21 +2078,22 @@ static void bar_update_ex(int mv, int now_) {
     if (want && surf && anim == AN_OUT) {   /* wanted again while leaving: turn around from where it is */
         long long el = t - anim_t0; if (el > anim_ms) el = anim_ms;
         anim = AN_IN; anim_t0 = t - (anim_ms - el); pend_at = 0; need_draw = 1; return; }
-    if (want == cur) { pend_at = 0; popwait_until = 0; return; }   /* nothing to change (also cancels an Offset / popup wait) */
+    if (want == cur) { pend_at = 0; popwait_until = 0; pop_waited = 0; return; }   /* nothing to change (also cancels an Offset / popup wait) */
     if (!want) {   /* hide: a desktop switch takes it instantly; otherwise the appear animation backwards (2026-12-02) */
         pend_at = 0;
-        if (!mv && !pop_force && popups_exist()) { if (!popwait_until) { pop_close(); popwait_until = t + bar_appear_ms + POPWAIT_MS; } return; }
-        popwait_until = 0; bar_hiding();
+        if (!mv && !pop_force && popups_exist()) { if (!popwait_until) { pop_close(); popwait_until = t + bar_appear_ms + POPWAIT_MS; pop_waited = 1; } return; }
+        popwait_until = 0; bar_hiding();   /* popups already asked to close: harmless */
         if (!mv && bar_appear && bar_appear_ms > 0) {
             long long el = anim == AN_IN ? t - anim_t0 : anim_ms;   /* closing while still appearing: reverse from there */
             anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
             anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms;
+            if (pop_waited && bar_pop_half) { anim_ms = bar_appear_ms / 2 > 0 ? bar_appear_ms / 2 : 1; el = anim_ms; }   /* popups had the first half */
             if (el > anim_ms) el = anim_ms;
-            anim = AN_OUT; anim_t0 = t - (anim_ms - el); need_draw = 1;
+            anim = AN_OUT; anim_t0 = t - (anim_ms - el); need_draw = 1; pop_waited = 0;
             zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);   /* windows take the strip now */
             return;
         }
-        anim = AN_NONE; surf_destroy(); return;
+        pop_waited = 0; anim = AN_NONE; surf_destroy(); return;
     }
     if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
     pend_at = 0; surf_create(); anim = AN_NONE; anim_fade = 0;
