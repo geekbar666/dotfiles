@@ -802,7 +802,10 @@ static void tiled_check(void) {
     char *ws = hypr_ask("j/activeworkspace"), *cl = ws ? hypr_ask("j/clients") : NULL;
     int t = 0;
     if (ws && cl) {
-        char *p = strstr(ws, "\"id\":"); int id = p ? atoi(p + 5) : 0; cur_ws = id;
+        char *p = strstr(ws, "\"id\":"); int id = p ? atoi(p + 5) : 0;
+        /* a desktop switch, whatever order Hyprland's events come in (activewindow arrives before workspacev2) */
+        if (id > 0 && cur_ws > 0 && id != cur_ws) ws_mv = id > cur_ws ? -1 : 1;
+        if (id > 0) cur_ws = id;
         for (char *c = strstr(cl, "\"address\":"); c; ) {
             char *nx = strstr(c + 1, "\"address\":"), save = 0;
             if (nx) { save = *nx; *nx = 0; }
@@ -860,7 +863,6 @@ static void hypr_read(void) {
         *nl = 0;
         static const char *const ev[] = { "openwindow>>", "closewindow>>", "movewindow", "workspace", "focusedmon", "changefloatingmode>>", "activewindow>>", "activespecial", NULL };
         for (int i = 0; ev[i]; i++) if (!strncmp(s, ev[i], strlen(ev[i]))) recheck = 1;
-        if (!strncmp(s, "workspacev2>>", 13)) { int nw = atoi(s + 13); if (nw > 0 && cur_ws > 0 && nw != cur_ws) ws_mv = nw > cur_ws ? -1 : 1; }
         if (!strncmp(s, "activewindow>>", 14)) {
             char *c = s + 14, *comma = strchr(c, ','); if (comma) *comma = 0;
             popup_open = !strcmp(c, "ds-popup");
@@ -871,8 +873,7 @@ static void hypr_read(void) {
     }
     hylen = strlen(s); memmove(hybuf, s, hylen);
     if (hylen >= sizeof hybuf - 1) hylen = 0;
-    if (recheck && bar_autohide) { int mv = ws_mv; ws_mv = 0; tiled_check(); bar_update_ex(mv, mv != 0); }
-    else ws_mv = 0;
+    if (recheck && bar_autohide) { ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0; bar_update_ex(mv, mv != 0); }
 }
 
 /* ---------------------------------------------------------------- tray: items */
@@ -2095,7 +2096,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; bar_update(); }
-            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); bar_update(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; bar_update(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
