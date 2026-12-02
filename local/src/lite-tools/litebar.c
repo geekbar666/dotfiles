@@ -60,6 +60,11 @@ static uint32_t th_bg = 0x000000, th_fg = 0xe6e6e6, th_soft = 0xb3b3b3, th_dim =
 /* bar opacity (2026-12-02): "barOpacity" 0-100 in ~/.config/lite/prefs.json (System Preferences › Menu Bar), re-read on
  * SIGUSR2. Only the bar background goes see-through; text, icons and hover highlights stay solid. */
 static int bar_alpha = 255;
+/* auto-hide (2026-12-02): "barAutoHide" in prefs.json. The bar goes away (and gives its strip to the windows) while the
+ * current workspace has a tiled window; floating ones (bar popups, file picker, dialogs) don't count. Super+Space
+ * (SIGUSR1) still hides/shows it by hand on top of that. Checked on Hyprland window/workspace events. */
+static int bar_autohide, tiled_here;
+static void bar_update(void);
 #define C_GREY    th_line
 #define C_DIM     th_dim
 #define TIP_DELAY 300   /* ms of hovering before the panel shows */
@@ -696,10 +701,11 @@ static void settings_load(void) {
         free(t);
     }
     snprintf(path, sizeof path, "%s/.config/lite/prefs.json", home);
-    bar_alpha = 255;
+    bar_alpha = 255; bar_autohide = 0;
     if ((t = slurp(path))) {
         char *o = strstr(t, "\"barOpacity\":");
         if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
+        if ((o = strstr(t, "\"barAutoHide\":"))) { o += 14; while (*o == ' ') o++; bar_autohide = !strncmp(o, "true", 4); }
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -750,14 +756,42 @@ static void hypr_init(void) {
     hyfd = hypr_sock(".socket2.sock");
     if (hyfd < 0) hy_retry_at = now_ms() + 1000;
 }
+static char *hypr_ask(const char *cmd) {   /* request on Hyprland's command socket; malloc'd reply or NULL */
+    int fd = hypr_sock(".socket.sock"); if (fd < 0) return NULL;
+    if (write(fd, cmd, strlen(cmd)) != (ssize_t)strlen(cmd)) { close(fd); return NULL; }
+    size_t cap = 65536, n = 0; char *b = malloc(cap); ssize_t r;
+    while ((r = read(fd, b + n, cap - 1 - n)) > 0) { n += r; if (n + 1 >= cap) b = realloc(b, cap *= 2); }
+    close(fd); b[n] = 0; return b;
+}
+static void tiled_check(void) {
+    if (!bar_autohide) { tiled_here = 0; return; }
+    char *ws = hypr_ask("j/activeworkspace"), *cl = ws ? hypr_ask("j/clients") : NULL;
+    int t = 0;
+    if (ws && cl) {
+        char *p = strstr(ws, "\"id\":"); int id = p ? atoi(p + 5) : 0;
+        for (char *c = strstr(cl, "\"address\":"); c; ) {
+            char *nx = strstr(c + 1, "\"address\":"), save = 0;
+            if (nx) { save = *nx; *nx = 0; }
+            char *w = strstr(c, "\"workspace\":"), *wi = w ? strstr(w, "\"id\":") : NULL;
+            if (wi && atoi(wi + 5) == id && strstr(c, "\"floating\": false") && strstr(c, "\"mapped\": true") && strstr(c, "\"hidden\": false")) t = 1;
+            if (nx) *nx = save;
+            if (t) break;
+            c = nx;
+        }
+    }
+    free(ws); free(cl); tiled_here = t;
+    if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "tiled_check: autohide=%d tiled=%d surf=%p visible=%d\n", bar_autohide, t, (void *)surf, visible);
+}
 static char hybuf[8192]; static size_t hylen;
 static void hypr_read(void) {
     ssize_t r = read(hyfd, hybuf + hylen, sizeof hybuf - 1 - hylen);
     if (r <= 0) { close(hyfd); hyfd = -1; hylen = 0; hy_retry_at = now_ms() + 1000; return; }
     hylen += r; hybuf[hylen] = 0;
-    char *s = hybuf, *nl;
+    char *s = hybuf, *nl; int recheck = 0;
     while ((nl = strchr(s, '\n'))) {
         *nl = 0;
+        static const char *const ev[] = { "openwindow>>", "closewindow>>", "movewindow", "workspace", "focusedmon", "changefloatingmode>>", "activewindow>>", "activespecial", NULL };
+        for (int i = 0; ev[i]; i++) if (!strncmp(s, ev[i], strlen(ev[i]))) recheck = 1;
         if (!strncmp(s, "activewindow>>", 14)) {
             char *c = s + 14, *comma = strchr(c, ','); if (comma) *comma = 0;
             popup_open = !strcmp(c, "ds-popup");
@@ -768,6 +802,7 @@ static void hypr_read(void) {
     }
     hylen = strlen(s); memmove(hybuf, s, hylen);
     if (hylen >= sizeof hybuf - 1) hylen = 0;
+    if (recheck && bar_autohide) { tiled_check(); bar_update(); }
 }
 
 /* ---------------------------------------------------------------- tray: items */
@@ -1877,6 +1912,10 @@ static void surf_destroy(void) {
     lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1; tip_hide(); tip_kind = -1;
 }
 
+static void bar_update(void) {   /* show the bar unless hidden by hand or (auto-hide) a tiled window is here */
+    int want = visible && !(bar_autohide && tiled_here);
+    if (want && !surf) surf_create(); else if (!want && surf) surf_destroy();
+}
 static void desk_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
     (void)d;
     zwlr_layer_surface_v1_ack_configure(l, serial);
@@ -1967,8 +2006,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (f[isig].revents & POLLIN) {
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
-            if (si.ssi_signo == SIGUSR1) { visible = !visible; if (visible) surf_create(); else surf_destroy(); }
-            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
+            if (si.ssi_signo == SIGUSR1) { visible = !visible; bar_update(); }
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); tiled_check(); bar_update(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
@@ -2042,6 +2081,7 @@ int main(void) {
     notif_init(); dnd_load();
     ncs_connect();
     hypr_init();
+    tiled_check(); bar_update();
 
     for (;;) {
         if (pa_retry_at && now_ms() >= pa_retry_at) { pa_retry_at = 0; pa_connect(); }
@@ -2052,7 +2092,7 @@ int main(void) {
         }
         if (net_dirty && sysbus) net_query();
         if (bt_dirty && sysbus) bt_query();
-        if (surf_closed) { surf_closed = 0; surf_destroy(); if (visible) surf_create(); }
+        if (surf_closed) { surf_closed = 0; surf_destroy(); bar_update(); }
         if (desk_closed) { desk_closed = 0; desk_destroy(); desk_create(); }
         if (need_draw) { update_hover(); draw(); }
         if (tip_dirty && tip_configured && !tip_busy) tip_draw();
