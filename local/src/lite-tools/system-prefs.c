@@ -234,7 +234,7 @@ static void build(void) {
         range(pref("Opacity (%)", T_INT, P_BAROPACITY, "How solid the menu bar background is. 0 = fully transparent (text and icons stay solid), 100 = solid."), 0, 100, 10),
         pref("Hide with tiled windows", T_BOOL, P_BARAUTOHIDE, "Hide the menu bar while the current desktop has a tiled window; it comes back on an empty desktop. Floating windows and popups don't count."),
         banim,
-        pref("Bar presumed off", T_BOOL, P_BARPRESUMED, "A desktop you switch to counts as having no bar until the switch animation has finished: nothing changes while it plays (a bar that was up stays up), then the bar is turned off or on for the new desktop. Replaces the slide-in."),
+        pref("Bar presumed off", T_BOOL, P_BARPRESUMED, "Switching desktops always leaves the bar off: a bar that was up slides away with its desktop, and nothing is drawn on the one you switch to. It comes back when that desktop asks for it (its last tiled window closes or floats) or with Super+Space."),
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
     SEC("Notifications", live("Do Not Disturb", T_BOOL, "test -e ~/.local/state/lite/dnd && echo do-not-disturb", G_DND, S_DND, "Hide notifications."),
         act("Clear all", A_CLEARNOTIF, "Dismiss every notification."));
