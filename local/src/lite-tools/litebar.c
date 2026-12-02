@@ -65,6 +65,19 @@ static int bar_alpha = 255;
  * (SIGUSR1) still hides/shows it by hand on top of that. Checked on Hyprland window/workspace events. */
 static int bar_autohide, tiled_here;
 static void bar_update(void);
+/* bar animation (2026-12-02): switching desktops slides the bar sideways together with the workspace (Hyprland's own
+ * workspaces animation: its speed and bezier are read from `hyprctl animations`), so it looks like part of the desktop
+ * it leaves / arrives with. A tiled window opening or the last one closing slides it up out of view / back down after
+ * "barDelayMs" (prefs.json, Menu Bar › Delay). "barSlideWs": false = always the up/down slide. Hyprland's own layer
+ * animation is off for the bar (layer rule in hyprland.lua), so the two don't fight. */
+enum { AN_NONE, AN_IN, AN_OUT };
+static int anim, anim_mv;                  /* anim_mv: 0 = up/down, -1 = content moves left, +1 = right */
+static long long anim_t0, pend_at; static int anim_ms;
+static int ws_ms = 800, ws_horiz = 1; static double bz[4] = { 0, .75, .15, 1 };
+static int bar_delay_ms = 250, bar_slide_ws = 1, cur_ws, ws_mv;
+#define VSLIDE_MS 300
+static void bar_update_ex(int mv, int now_);
+static double ease(double x);
 #define C_GREY    th_line
 #define C_DIM     th_dim
 #define TIP_DELAY 300   /* ms of hovering before the panel shows */
@@ -355,6 +368,23 @@ static void draw(void) {
         x -= 9;
     }
 
+    if (anim && anim_ms > 0) {   /* slide: shift the finished picture, the uncovered part is see-through */
+        double p = (now_ms() - anim_t0) / (double)anim_ms, e = ease(p < 0 ? 0 : p > 1 ? 1 : p), off = anim == AN_IN ? 1 - e : e;
+        uint32_t *px = (uint32_t *)b->data;
+        if (anim_mv) {
+            int dx = (int)((anim == AN_OUT ? anim_mv : -anim_mv) * off * bar_w + (anim_mv > 0 ? .5 : -.5));
+            if (dx > bar_w) dx = bar_w;
+            if (dx < -bar_w) dx = -bar_w;
+            for (int y = 0; y < BAR_H; y++) {
+                uint32_t *r = px + (size_t)y * bar_w;
+                if (dx > 0) { memmove(r + dx, r, (size_t)(bar_w - dx) * 4); memset(r, 0, (size_t)dx * 4); }
+                else if (dx < 0) { memmove(r, r - dx, (size_t)(bar_w + dx) * 4); memset(r + bar_w + dx, 0, (size_t)(-dx) * 4); }
+            }
+        } else {
+            int dy = (int)(off * BAR_H + .5); if (dy > BAR_H) dy = BAR_H;
+            if (dy) { memmove(px, px + (size_t)dy * bar_w, (size_t)(BAR_H - dy) * bar_w * 4); memset(px + (size_t)(BAR_H - dy) * bar_w, 0, (size_t)dy * bar_w * 4); }
+        }
+    }
     wl_surface_attach(surf, b->wb, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, bar_w, BAR_H);
     wl_surface_commit(surf);
@@ -706,6 +736,9 @@ static void settings_load(void) {
         char *o = strstr(t, "\"barOpacity\":");
         if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
         if ((o = strstr(t, "\"barAutoHide\":"))) { o += 14; while (*o == ' ') o++; bar_autohide = !strncmp(o, "true", 4); }
+        bar_delay_ms = 250; bar_slide_ws = 1;
+        if ((o = strstr(t, "\"barDelayMs\":"))) { int d = atoi(o + 13); bar_delay_ms = d < 0 ? 0 : d > 5000 ? 5000 : d; }
+        if ((o = strstr(t, "\"barSlideWs\":"))) { o += 13; while (*o == ' ') o++; bar_slide_ws = strncmp(o, "false", 5) != 0; }
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -768,7 +801,7 @@ static void tiled_check(void) {
     char *ws = hypr_ask("j/activeworkspace"), *cl = ws ? hypr_ask("j/clients") : NULL;
     int t = 0;
     if (ws && cl) {
-        char *p = strstr(ws, "\"id\":"); int id = p ? atoi(p + 5) : 0;
+        char *p = strstr(ws, "\"id\":"); int id = p ? atoi(p + 5) : 0; cur_ws = id;
         for (char *c = strstr(cl, "\"address\":"); c; ) {
             char *nx = strstr(c + 1, "\"address\":"), save = 0;
             if (nx) { save = *nx; *nx = 0; }
@@ -782,6 +815,40 @@ static void tiled_check(void) {
     free(ws); free(cl); tiled_here = t;
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "tiled_check: autohide=%d tiled=%d surf=%p visible=%d\n", bar_autohide, t, (void *)surf, visible);
 }
+/* Hyprland's workspace animation: duration (speed x 100 ms), bezier, and whether it slides sideways */
+static double bz_coord(double t, double a, double b) { double u = 1 - t; return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t; }
+static double ease(double x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    double lo = 0, hi = 1, t = x;
+    for (int i = 0; i < 30; i++) { t = (lo + hi) / 2; if (bz_coord(t, bz[0], bz[2]) < x) lo = t; else hi = t; }
+    return bz_coord(t, bz[1], bz[3]);
+}
+static const char *anim_field(const char *blk, const char *key, char *out, size_t n) {
+    char pat[32]; snprintf(pat, sizeof pat, "\t\t%s: ", key);
+    const char *k = strstr(blk, pat), *end = strstr(blk + 1, "\tname: ");
+    if (!k || (end && k > end)) { *out = 0; return NULL; }
+    k += strlen(pat); size_t l = strcspn(k, "\n"); if (l >= n) l = n - 1; memcpy(out, k, l); out[l] = 0; return out;
+}
+static void anim_load(void) {
+    char *a = hypr_ask("animations"); if (!a) return;
+    char v[64], bzn[64] = "default";
+    const char *blk = strstr(a, "\tname: workspaces\n");
+    if (blk && anim_field(blk, "overriden", v, sizeof v) && atoi(v) == 0) blk = strstr(a, "\tname: global\n");
+    if (blk) {
+        if (anim_field(blk, "enabled", v, sizeof v) && atoi(v) == 0) ws_ms = 0;
+        else if (anim_field(blk, "speed", v, sizeof v)) ws_ms = (int)(atof(v) * 100);
+        ws_horiz = !(anim_field(blk, "style", v, sizeof v) && (strstr(v, "vert") || strstr(v, "fade")));
+        if (anim_field(blk, "bezier", v, sizeof v) && *v) snprintf(bzn, sizeof bzn, "%s", v);
+    }
+    char pat[96]; snprintf(pat, sizeof pat, "\tname: %s\n\t\tX0: ", bzn);
+    const char *b = strstr(a, "beziers:"); b = b ? strstr(b, pat) : NULL;
+    if (b) { b += strlen(pat) - 6; double q[4]; const char *keys[] = { "X0: ", "Y0: ", "X1: ", "Y1: " }; int ok = 1;
+             for (int i = 0; i < 4; i++) { const char *k = strstr(b, keys[i]); if (!k) { ok = 0; break; } q[i] = atof(k + 4); }
+             if (ok) memcpy(bz, q, sizeof q); }
+    free(a);
+    if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "anim_load: ws_ms=%d horiz=%d bezier=%.2f,%.2f,%.2f,%.2f\n", ws_ms, ws_horiz, bz[0], bz[1], bz[2], bz[3]);
+}
 static char hybuf[8192]; static size_t hylen;
 static void hypr_read(void) {
     ssize_t r = read(hyfd, hybuf + hylen, sizeof hybuf - 1 - hylen);
@@ -792,6 +859,7 @@ static void hypr_read(void) {
         *nl = 0;
         static const char *const ev[] = { "openwindow>>", "closewindow>>", "movewindow", "workspace", "focusedmon", "changefloatingmode>>", "activewindow>>", "activespecial", NULL };
         for (int i = 0; ev[i]; i++) if (!strncmp(s, ev[i], strlen(ev[i]))) recheck = 1;
+        if (!strncmp(s, "workspacev2>>", 13)) { int nw = atoi(s + 13); if (nw > 0 && cur_ws > 0 && nw != cur_ws) ws_mv = nw > cur_ws ? -1 : 1; }
         if (!strncmp(s, "activewindow>>", 14)) {
             char *c = s + 14, *comma = strchr(c, ','); if (comma) *comma = 0;
             popup_open = !strcmp(c, "ds-popup");
@@ -802,7 +870,8 @@ static void hypr_read(void) {
     }
     hylen = strlen(s); memmove(hybuf, s, hylen);
     if (hylen >= sizeof hybuf - 1) hylen = 0;
-    if (recheck && bar_autohide) { tiled_check(); bar_update(); }
+    if (recheck && bar_autohide) { int mv = ws_mv; ws_mv = 0; tiled_check(); bar_update_ex(mv, mv != 0); }
+    else ws_mv = 0;
 }
 
 /* ---------------------------------------------------------------- tray: items */
@@ -1912,9 +1981,32 @@ static void surf_destroy(void) {
     lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1; tip_hide(); tip_kind = -1;
 }
 
-static void bar_update(void) {   /* show the bar unless hidden by hand or (auto-hide) a tiled window is here */
-    int want = visible && !(bar_autohide && tiled_here);
-    if (want && !surf) surf_create(); else if (!want && surf) surf_destroy();
+/* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
+ * (slide sideways with it, right away); otherwise up/down after bar_delay_ms unless now_ is set. */
+static void bar_update_ex(int mv, int now_) {
+    int want = visible && !(bar_autohide && tiled_here), cur = surf && anim != AN_OUT;
+    if (want == cur) { pend_at = 0; return; }
+    if (!mv && !now_ && bar_delay_ms > 0) { if (!pend_at) pend_at = now_ms() + bar_delay_ms; return; }
+    pend_at = 0;
+    if (mv && !(bar_slide_ws && ws_horiz && ws_ms > 0)) mv = 0;
+    anim_mv = mv; anim_ms = mv ? ws_ms : VSLIDE_MS; anim_t0 = now_ms();
+    if (want) {
+        if (!surf) surf_create();
+        else { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, BAR_H); wl_surface_commit(surf); }
+        anim = anim_ms > 0 ? AN_IN : AN_NONE;
+    } else {
+        zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);   /* windows take the strip now */
+        if (anim_ms > 0) anim = AN_OUT; else { anim = AN_NONE; surf_destroy(); }
+    }
+    need_draw = 1;
+}
+static void bar_update(void) { bar_update_ex(0, 1); }
+static void anim_tick(void) {
+    long long t = now_ms();
+    if (pend_at && t >= pend_at) { pend_at = 0; bar_update_ex(0, 1); }
+    if (!anim) return;
+    if (t - anim_t0 >= anim_ms) { if (anim == AN_OUT) surf_destroy(); anim = AN_NONE; }
+    need_draw = 1;
 }
 static void desk_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
     (void)d;
@@ -1987,6 +2079,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (pa_retry_at) to = min_to(to, pa_retry_at > now ? (int)(pa_retry_at - now) : 0);
     if (ncs_retry_at) to = min_to(to, ncs_retry_at > now ? (int)(ncs_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
+    if (anim) to = min_to(to, 8);
+    if (pend_at) to = min_to(to, pend_at > now ? (int)(pend_at - now) : 0);
     if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);
     { long long ne = np_next_expire(); if (ne) to = min_to(to, ne > now ? (int)(ne - now) : 0); }
     if (np_dirty && np_configured && !np_busy) to = min_to(to, 0);
@@ -2007,7 +2101,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; bar_update(); }
-            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); tiled_check(); bar_update(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); bar_update(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
@@ -2081,7 +2175,7 @@ int main(void) {
     notif_init(); dnd_load();
     ncs_connect();
     hypr_init();
-    tiled_check(); bar_update();
+    anim_load(); tiled_check(); bar_update();
 
     for (;;) {
         if (pa_retry_at && now_ms() >= pa_retry_at) { pa_retry_at = 0; pa_connect(); }
@@ -2094,6 +2188,7 @@ int main(void) {
         if (bt_dirty && sysbus) bt_query();
         if (surf_closed) { surf_closed = 0; surf_destroy(); bar_update(); }
         if (desk_closed) { desk_closed = 0; desk_destroy(); desk_create(); }
+        anim_tick();
         if (need_draw) { update_hover(); draw(); }
         if (tip_dirty && tip_configured && !tip_busy) tip_draw();
         if (np_dirty && np_configured && !np_busy) np_draw();

@@ -143,6 +143,7 @@ end)
 -- hl.layer_rule({ name = "lite-mako",   match = { namespace = "notifications" }, blur = true, ignore_alpha = 0.1 })
 -- hl.layer_rule({ name = "lite-fuzzel", match = { namespace = "launcher" },      blur = true, ignore_alpha = 0.1 })
 -- hl.layer_rule({ name = "lite-wob",    match = { namespace = "wob" },           blur = true, ignore_alpha = 0.1 })
+hl.layer_rule({ name = "litebar-noanim", match = { namespace = "^waybar$" }, no_anim = true })   -- litebar animates itself (slides with desktops, 2026-12-02); Hyprland's layer fade would fight it
 hl.window_rule({ name = "lite-popup", match = { class = "^ds-popup$" }, float = true, animation = "slide top" })   -- size from foot -W; position set per click by `ds` (rule "ds-popup-pos")
 hl.window_rule({ name = "run-popup", match = { class = "^ds-popup$", title = "^ds:run-tui$" }, animation = "popin 85%" })   -- Super+R Run box opens in the middle: pop in from the centre instead of sliding from the top (2026-11-30)
 hl.window_rule({ name = "file-picker", match = { class = "^file-picker$" }, float = true })   -- yazi as a file picker (telegram-tui's + button); size from foot -W
