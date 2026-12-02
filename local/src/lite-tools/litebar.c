@@ -78,6 +78,10 @@ static int anim, anim_mv;                  /* anim_mv: 0 = up/down, -1 = content
 static long long anim_t0, pend_at; static int anim_ms;
 static int ws_ms = 800, ws_horiz = 1; static double bz[4] = { 0, .75, .15, 1 };
 static int bar_anim, cur_ws, ws_mv;   /* bar_anim: 0 Window, 1 Offset */
+/* "Bar presumed off" ("barPresumedOff"): a desktop you switch to counts as having no bar until the switch animation has
+ * finished; nothing changes while it plays (an old bar stays up), then the bar is set for the new desktop at once. */
+static int bar_presumed; static long long switch_until, next_poll;
+#define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
 #define C_GREY    th_line
@@ -738,8 +742,9 @@ static void settings_load(void) {
         char *o = strstr(t, "\"barOpacity\":");
         if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
         if ((o = strstr(t, "\"barAutoHide\":"))) { o += 14; while (*o == ' ') o++; bar_autohide = !strncmp(o, "true", 4); }
-        bar_anim = 0;
+        bar_anim = 0; bar_presumed = 0;
         if ((o = strstr(t, "\"barAnim\":"))) bar_anim = atoi(o + 10) == 1;
+        if ((o = strstr(t, "\"barPresumedOff\":"))) { o += 17; while (*o == ' ') o++; bar_presumed = !strncmp(o, "true", 4); }
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -853,6 +858,7 @@ static void anim_load(void) {
     free(a);
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "anim_load: ws_ms=%d horiz=%d bezier=%.2f,%.2f,%.2f,%.2f\n", ws_ms, ws_horiz, bz[0], bz[1], bz[2], bz[3]);
 }
+static void bar_recheck(void) { ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0; bar_update_ex(mv, 0); }
 static char hybuf[8192]; static size_t hylen;
 static void hypr_read(void) {
     ssize_t r = read(hyfd, hybuf + hylen, sizeof hybuf - 1 - hylen);
@@ -873,7 +879,7 @@ static void hypr_read(void) {
     }
     hylen = strlen(s); memmove(hybuf, s, hylen);
     if (hylen >= sizeof hybuf - 1) hylen = 0;
-    if (recheck && bar_autohide) { ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0; bar_update_ex(mv, 0); }
+    if (recheck && bar_autohide) bar_recheck();
 }
 
 /* ---------------------------------------------------------------- tray: items */
@@ -1988,19 +1994,24 @@ static void surf_destroy(void) {
 /* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 static void bar_update_ex(int mv, int now_) {
+    long long t = now_ms();
+    if (bar_presumed && !now_) {   /* nothing changes while a desktop switch plays; settle it when it's done */
+        if (mv && ws_ms > 0) switch_until = t + ws_ms;
+        if (switch_until && t < switch_until) { pend_at = switch_until; return; }
+    }
     int want = visible && !(bar_autohide && tiled_here), cur = surf != NULL;
-    if (!want) pend_at = 0;
-    if (want == cur) { if (want) pend_at = 0; return; }
-    if (!want) { anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
-    if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = now_ms() + ws_ms; return; }   /* Offset: wait */
+    if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
+    if (!want) { pend_at = 0; anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
+    if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
     pend_at = 0; surf_create(); anim = AN_NONE;
-    if (bar_anim == 0 && mv && ws_horiz && ws_ms > 0) { anim = AN_IN; anim_mv = mv; anim_ms = ws_ms; anim_t0 = now_ms(); }   /* Window: slide in */
+    if (bar_anim == 0 && mv && ws_horiz && ws_ms > 0) { anim = AN_IN; anim_mv = mv; anim_ms = ws_ms; anim_t0 = t; }   /* Window: slide in */
     need_draw = 1;
 }
 static void bar_update(void) { bar_update_ex(0, 1); }
 static void anim_tick(void) {
     long long t = now_ms();
-    if (pend_at && t >= pend_at) { pend_at = 0; bar_update_ex(0, 1); }
+    if (pend_at && t >= pend_at) { pend_at = 0; switch_until = 0; bar_update_ex(0, 1); }
+    if (bar_autohide && t >= next_poll) { next_poll = t + POLL_MS; bar_recheck(); }
     if (!anim) return;
     if (t - anim_t0 >= anim_ms) { if (anim == AN_OUT) surf_destroy(); anim = AN_NONE; }
     need_draw = 1;
@@ -2077,6 +2088,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (ncs_retry_at) to = min_to(to, ncs_retry_at > now ? (int)(ncs_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
     if (anim) to = min_to(to, 8);
+    if (bar_autohide) to = min_to(to, next_poll > now ? (int)(next_poll - now) : 0);
     if (pend_at) to = min_to(to, pend_at > now ? (int)(pend_at - now) : 0);
     if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);
     { long long ne = np_next_expire(); if (ne) to = min_to(to, ne > now ? (int)(ne - now) : 0); }
