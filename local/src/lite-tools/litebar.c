@@ -1995,11 +1995,22 @@ static void surf_destroy(void) {
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
-    if (bar_presumed && !now_) {   /* nothing changes while a desktop switch plays; settle it when it's done */
-        if (mv && ws_ms > 0) switch_until = t + ws_ms;
+    if (bar_presumed && !now_) {
+        /* the desktop we switch to never gets a bar while the switch plays: a bar that was up slides out with the
+         * desktop it belongs to (like one of its windows) and is removed when the switch is done; then the bar is
+         * set for the new desktop at once */
+        if (mv && ws_ms > 0) {
+            switch_until = pend_at = t + ws_ms;
+            if (surf && anim != AN_OUT) {
+                if (ws_horiz) { anim = AN_OUT; anim_mv = mv; anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
+                else { anim = AN_NONE; surf_destroy(); }
+            }
+            return;
+        }
         if (switch_until && t < switch_until) { pend_at = switch_until; return; }
     }
-    int want = visible && !(bar_autohide && tiled_here), cur = surf != NULL;
+    int want = visible && !(bar_autohide && tiled_here), cur = surf && anim != AN_OUT;
+    if (want && surf && anim == AN_OUT) { anim = AN_NONE; pend_at = 0; need_draw = 1; return; }   /* keep it after all */
     if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
     if (!want) { pend_at = 0; anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
     if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
@@ -2010,6 +2021,7 @@ static void bar_update_ex(int mv, int now_) {
 static void bar_update(void) { bar_update_ex(0, 1); }
 static void anim_tick(void) {
     long long t = now_ms();
+    if (anim == AN_OUT && t - anim_t0 >= anim_ms) { surf_destroy(); anim = AN_NONE; }
     if (pend_at && t >= pend_at) { pend_at = 0; switch_until = 0; bar_update_ex(0, 1); }
     if (bar_autohide && t >= next_poll) { next_poll = t + POLL_MS; bar_recheck(); }
     if (!anim) return;
