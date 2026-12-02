@@ -13,13 +13,13 @@ static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1
 
 /* ------------------------------------------------------------------ prefs */
 enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
-       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, NP };
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, P_BARAPPEARCURVE, P_WSANIM, P_WSMS, P_WSCURVE, NP };
 static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
-    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs" };
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs", "barAppearCurve", "wsAnim", "wsMs", "wsCurve" };
 enum { PT_INT, PT_FLOAT, PT_BOOL };
 static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
-    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT };
-static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250 };
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250, 0, 0, 400, 0 };
 static Str extra;   /* keys we don't know, kept as raw JSON text */
 
 static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -54,6 +54,16 @@ static void apply_input(void) {
     hyprf("eval hl.config({ input = { repeat_rate = %d, repeat_delay = %d, sensitivity = %.2f, natural_scroll = %s, "
           "touchpad = { natural_scroll = %s, tap_to_click = %s, disable_while_typing = %s, scroll_factor = %.2f } } })",
           (int)P[P_REPRATE], (int)P[P_REPDELAY], P[P_MSENS], lb(P[P_MNAT]), lb(P[P_TPNAT]), lb(P[P_TPTAP]), lb(P[P_TPDWT]), P[P_TPSCROLL]);
+}
+/* desktop switch animation (2026-12-02): Hyprland's "workspaces" animation, set live with hl.animation (also at login
+ * via --apply); litebar re-reads it on SIGUSR2 so the bar moves the same way */
+static const char *WSSTYLE[] = { "slide", "slidevert", "fade", "slidefade 20%", "slidefadevert 20%", "slide" };
+static void apply_ws(void) {
+    int a = (int)P[P_WSANIM]; if (a < 0 || a > 5) a = 0;
+    double sp = P[P_WSMS] / 100.0; if (sp < 0.1) sp = 0.1;
+    hyprf("eval hl.animation({ leaf = \"workspaces\", enabled = %s, speed = %.2f, bezier = \"%s\", style = \"%s\" })",
+          a == 5 ? "false" : "true", sp, P[P_WSCURVE] ? "linear" : "default", WSSTYLE[a]);
+    free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar"));
 }
 static void apply_night(void) {
     free(RUN(0, 5000, NULL, "pkill", "-x", "hyprsunset"));
@@ -140,7 +150,8 @@ static void apply_pref(int k) {
     case P_NIGHTON: case P_NIGHTTEMP: apply_night(); break;
     case P_CLOCK24: case P_SHOWDATE: case P_SHOWSEC: case P_BATPCT: apply_bar(); break;
     case P_BARFONT: apply_bar_font(); break;
-    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: case P_BARPRESUMED: case P_BARAPPEAR: case P_BARAPPEARMS: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
+    case P_WSANIM: case P_WSMS: case P_WSCURVE: apply_ws(); break;
+    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: case P_BARPRESUMED: case P_BARAPPEAR: case P_BARAPPEARMS: case P_BARAPPEARCURVE: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
     case P_LOCKMIN: case P_SCREENOFF: apply_idle(); break;
     default: apply_input();
     }
@@ -191,7 +202,9 @@ static Section sec(const char *name, int n, Item *src) { Section s = { name, xma
 #define SEC(name, ...) do { Item _t[] = { __VA_ARGS__ }; S[NS++] = sec(name, sizeof _t / sizeof *_t, _t); } while (0)
 static const double LOCKS[] = { 0, 5, 10, 15, 30, 60 }, OFFS[] = { 0, 5, 10, 11, 15, 30, 60 };
 static char *BANIMS[] = { "Window", "Offset" };
-static char *BAPPEAR[] = { "None", "Fade", "Slide down" };   /* index = barAppear */   /* index = barAnim in prefs.json */
+static char *BAPPEAR[] = { "None", "Fade", "Slide down" };   /* index = barAppear */
+static char *CURVES[] = { "Eased", "Linear" };   /* index = barAppearCurve / wsCurve */
+static char *WSANIMS[] = { "Slide", "Slide vertical", "Fade", "Slide + fade", "Slide + fade vertical", "None" };   /* index = wsAnim */   /* index = barAnim in prefs.json */
 static char *PMODES[] = { "power-saver", "balanced", "performance" };
 
 static void build(void) {
@@ -230,6 +243,10 @@ static void build(void) {
         PICK("Lines", "line", A_PICK_LINE, "Borders and muted icons."));
     Item banim = pref("Animation", T_ENUM, P_BARANIM, "How the bar comes back (with Hide with tiled windows). Window: it slides in with the desktop you switch to, like part of it. Offset: it appears once the desktop switch animation has finished. Either way it disappears instantly when a tiled window takes the desktop."); banim.opts = BANIMS; banim.nopts = 2;
     Item bapp = pref("Appear animation", T_ENUM, P_BARAPPEAR, "How the bar shows up on the same desktop: Super+Space, or when the last tiled window closes. Fade in, or slide down from the top like the bar popups. Desktop switches use Animation."); bapp.opts = BAPPEAR; bapp.nopts = 3;
+    Item bcurve = pref("Appear curve", T_ENUM, P_BARAPPEARCURVE, "Eased: starts fast and settles. Linear: the same speed the whole way."); bcurve.opts = CURVES; bcurve.nopts = 2;
+    Item wsa = pref("Switch animation", T_ENUM, P_WSANIM, "How desktops change (Super+1, 2, 3...). The menu bar moves the same way."); wsa.opts = WSANIMS; wsa.nopts = 6;
+    Item wsc = pref("Switch curve", T_ENUM, P_WSCURVE, "Eased: starts fast and settles. Linear: the same speed the whole way."); wsc.opts = CURVES; wsc.nopts = 2;
+    SEC("Desktops", wsa, range(pref("Switch duration (ms)", T_INT, P_WSMS, "How long switching desktops takes."), 100, 1500, 50), wsc);
     SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
@@ -237,6 +254,7 @@ static void build(void) {
         pref("Hide with tiled windows", T_BOOL, P_BARAUTOHIDE, "Hide the menu bar while the current desktop has a tiled window; it comes back on an empty desktop. Floating windows and popups don't count."),
         banim, bapp,
         range(pref("Appear duration (ms)", T_INT, P_BARAPPEARMS, "How long the appear animation takes."), 0, 1500, 50),
+        bcurve,
         pref("Bar presumed off", T_BOOL, P_BARPRESUMED, "Switching desktops always leaves the bar off: a bar that was up slides away with its desktop, and nothing is drawn on the one you switch to. It comes back when that desktop asks for it (its last tiled window closes or floats) or with Super+Space."),
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
     SEC("Notifications", live("Do Not Disturb", T_BOOL, "test -e ~/.local/state/lite/dnd && echo do-not-disturb", G_DND, S_DND, "Hide notifications."),
@@ -809,7 +827,7 @@ int main(int argc, char **argv) {
     snapf(EE_IN, sizeof EE_IN, "%s/.config/easyeffects/input", HOME_);
     setenv("LC_ALL", "C.UTF-8", 0);
     load_prefs();
-    if (argc > 1 && !strcmp(argv[1], "--apply")) { apply_input(); apply_night(); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "--apply")) { apply_input(); apply_night(); apply_ws(); return 0; }
     build();
     if (argc > 1) for (int i = 0; i < NS; i++) if (!strcasecmp(S[i].name, argv[1])) { curs[0] = i; level = S[i].n ? 1 : 0; }
     tui_begin(0);

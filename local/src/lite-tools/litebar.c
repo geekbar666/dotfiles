@@ -18,6 +18,7 @@
  * Settings shared with System Preferences (which edits the waybar files): clock format and battery % from
  * ~/.config/waybar/config.jsonc, font size from style.css. SIGUSR1 = show/hide (ds bar-toggle), SIGUSR2 = re-read them. */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -74,9 +75,14 @@ static void bar_update(void);
  * back instantly (Window) or after the same wait (Offset) when the last tiled window closes. Hyprland's own layer
  * animation is off for the bar (layer rule in hyprland.lua), so they don't fight. */
 enum { AN_NONE, AN_IN, AN_OUT };
-static int anim, anim_mv;                  /* anim_mv: 0 = up/down, -1 = content moves left, +1 = right */
+static int anim;
+/* where the picture is at the "fully away" end (pixels, signed), whether it fades, and the curve (0 Hyprland's bezier,
+ * 1 linear, 2 smooth ease-in-out) */
+static double anim_dx, anim_dy; static int anim_curve;
 static long long anim_t0, pend_at; static int anim_ms;
-static int ws_ms = 800, ws_horiz = 1; static double bz[4] = { 0, .75, .15, 1 };
+static int ws_ms = 800; static double bz[4] = { 0, .75, .15, 1 };
+/* Hyprland's workspaces style as motion: fraction of the screen width / height it moves, and whether it fades */
+static double ws_dxf = 1, ws_dyf, scr_h = 1080; static int ws_fade;
 static int bar_anim, cur_ws, ws_mv;   /* bar_anim: 0 Window, 1 Offset */
 /* "Bar presumed off" ("barPresumedOff"): a desktop you switch to counts as having no bar until the switch animation has
  * finished; nothing changes while it plays (an old bar stays up), then the bar is set for the new desktop at once. */
@@ -87,7 +93,7 @@ static int presumed_hide, prev_tiled;
 /* appear animation (2026-12-02): how the bar shows up when it isn't sliding in with a desktop switch (Super+Space, the
  * last tiled window closing, start-up, after an Offset wait). "barAppear": 0 none, 1 fade, 2 slide down from the top
  * (like the bar popups); "barAppearMs" duration. Hyprland's default bezier. */
-static int bar_appear = 2, bar_appear_ms = 250, anim_fade;
+static int bar_appear = 2, bar_appear_ms = 250, bar_appear_lin, anim_fade;
 #define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
@@ -381,28 +387,29 @@ static void draw(void) {
         x -= 9;
     }
 
-    if (anim && anim_ms > 0) {   /* slide: shift the finished picture, the uncovered part is see-through */
-        double p = (now_ms() - anim_t0) / (double)anim_ms, e = ease(p < 0 ? 0 : p > 1 ? 1 : p), off = anim == AN_IN ? 1 - e : e;
+    if (anim && anim_ms > 0) {   /* move / fade the finished picture; the uncovered part is see-through */
+        double p = (now_ms() - anim_t0) / (double)anim_ms; p = p < 0 ? 0 : p > 1 ? 1 : p;
+        double e = anim_curve == 1 ? p : anim_curve == 2 ? p * p * (3 - 2 * p) : ease(p), off = anim == AN_IN ? 1 - e : e;
         uint32_t *px = (uint32_t *)b->data;
+        double fy = off * anim_dy, fx = off * anim_dx; int dy = (int)(fy < 0 ? fy - .5 : fy + .5), dx = (int)(fx < 0 ? fx - .5 : fx + .5);
+        if (dy > BAR_H) dy = BAR_H;
+        if (dy < -BAR_H) dy = -BAR_H;
+        if (dx > bar_w) dx = bar_w;
+        if (dx < -bar_w) dx = -bar_w;
+        size_t row = (size_t)bar_w * 4;
+        if (dy < 0) { memmove(px, px + (size_t)(-dy) * bar_w, (size_t)(BAR_H + dy) * row); memset(px + (size_t)(BAR_H + dy) * bar_w, 0, (size_t)(-dy) * row); }
+        else if (dy > 0) { memmove(px + (size_t)dy * bar_w, px, (size_t)(BAR_H - dy) * row); memset(px, 0, (size_t)dy * row); }
+        if (dx) for (int y = 0; y < BAR_H; y++) {
+            uint32_t *r = px + (size_t)y * bar_w;
+            if (dx > 0) { memmove(r + dx, r, (size_t)(bar_w - dx) * 4); memset(r, 0, (size_t)dx * 4); }
+            else { memmove(r, r - dx, (size_t)(bar_w + dx) * 4); memset(r + bar_w + dx, 0, (size_t)(-dx) * 4); }
+        }
         if (anim_fade) {   /* premultiplied ARGB: scale every channel */
-            double q = p < 0 ? 0 : p > 1 ? 1 : p, vis = q * q * (3 - 2 * q);   /* fade: even ease-in-out (the front-loaded bezier made it a pop) */
-            unsigned f = (unsigned)(vis * 256 + .5); if (f > 256) f = 256;
+            unsigned f = (unsigned)((1 - off) * 256 + .5); if (f > 256) f = 256;
             for (size_t i = 0, n = (size_t)bar_w * BAR_H; i < n; i++) {
                 uint32_t c = px[i];
                 px[i] = (((c >> 24) * f >> 8) << 24) | ((((c >> 16) & 255) * f >> 8) << 16) | ((((c >> 8) & 255) * f >> 8) << 8) | ((c & 255) * f >> 8);
             }
-        } else if (anim_mv) {
-            int dx = (int)((anim == AN_OUT ? anim_mv : -anim_mv) * off * bar_w + (anim_mv > 0 ? .5 : -.5));
-            if (dx > bar_w) dx = bar_w;
-            if (dx < -bar_w) dx = -bar_w;
-            for (int y = 0; y < BAR_H; y++) {
-                uint32_t *r = px + (size_t)y * bar_w;
-                if (dx > 0) { memmove(r + dx, r, (size_t)(bar_w - dx) * 4); memset(r, 0, (size_t)dx * 4); }
-                else if (dx < 0) { memmove(r, r - dx, (size_t)(bar_w + dx) * 4); memset(r + bar_w + dx, 0, (size_t)(-dx) * 4); }
-            }
-        } else {
-            int dy = (int)(off * BAR_H + .5); if (dy > BAR_H) dy = BAR_H;
-            if (dy) { memmove(px, px + (size_t)dy * bar_w, (size_t)(BAR_H - dy) * bar_w * 4); memset(px + (size_t)(BAR_H - dy) * bar_w, 0, (size_t)dy * bar_w * 4); }
         }
     }
     wl_surface_attach(surf, b->wb, 0, 0);
@@ -762,6 +769,7 @@ static void settings_load(void) {
         bar_appear = 2; bar_appear_ms = 250;
         if ((o = strstr(t, "\"barAppear\":"))) { int v = atoi(o + 12); bar_appear = v < 0 || v > 2 ? 2 : v; }
         if ((o = strstr(t, "\"barAppearMs\":"))) { int v = atoi(o + 14); bar_appear_ms = v < 0 ? 0 : v > 3000 ? 3000 : v; }
+        bar_appear_lin = (o = strstr(t, "\"barAppearCurve\":")) && atoi(o + 17) == 1;
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -864,7 +872,16 @@ static void anim_load(void) {
     if (blk) {
         if (anim_field(blk, "enabled", v, sizeof v) && atoi(v) == 0) ws_ms = 0;
         else if (anim_field(blk, "speed", v, sizeof v)) ws_ms = (int)(atof(v) * 100);
-        ws_horiz = !(anim_field(blk, "style", v, sizeof v) && (strstr(v, "vert") || strstr(v, "fade")));
+        /* style: slide | slidevert | fade | slidefade N% | slidefadevert N% (empty = slide) */
+        ws_dxf = 1; ws_dyf = 0; ws_fade = 0;
+        if (anim_field(blk, "style", v, sizeof v) && *v) {
+            char *pc = strchr(v, '%'); double fr = 1;
+            if (pc) { char *q = pc; while (q > v && (isdigit((unsigned char)q[-1]) || q[-1] == '.')) q--; fr = atof(q) / 100; }
+            int vert = strstr(v, "vert") != NULL;
+            if (!strncmp(v, "fade", 4)) { ws_dxf = 0; ws_fade = 1; }
+            else if (!strncmp(v, "slidefade", 9)) { ws_dxf = vert ? 0 : fr; ws_dyf = vert ? fr : 0; ws_fade = 1; }
+            else if (vert) { ws_dxf = 0; ws_dyf = 1; }
+        }
         if (anim_field(blk, "bezier", v, sizeof v) && *v) snprintf(bzn, sizeof bzn, "%s", v);
     }
     char pat[96]; snprintf(pat, sizeof pat, "\tname: %s\n\t\tX0: ", bzn);
@@ -873,7 +890,13 @@ static void anim_load(void) {
              for (int i = 0; i < 4; i++) { const char *k = strstr(b, keys[i]); if (!k) { ok = 0; break; } q[i] = atof(k + 4); }
              if (ok) memcpy(bz, q, sizeof q); }
     free(a);
-    if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "anim_load: ws_ms=%d horiz=%d bezier=%.2f,%.2f,%.2f,%.2f\n", ws_ms, ws_horiz, bz[0], bz[1], bz[2], bz[3]);
+    if ((a = hypr_ask("j/monitors"))) {   /* logical screen height, for vertical desktop slides */
+        char *h = strstr(a, "\"height\":"), *sc = strstr(a, "\"scale\":");
+        double hh = h ? atof(h + 9) : 0, ss = sc ? atof(sc + 8) : 1;
+        if (hh > 0) scr_h = hh / (ss > 0 ? ss : 1);
+        free(a);
+    }
+    if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "anim_load: ws_ms=%d dx=%.2f dy=%.2f fade=%d scr_h=%.0f bezier=%.2f,%.2f,%.2f,%.2f\n", ws_ms, ws_dxf, ws_dyf, ws_fade, scr_h, bz[0], bz[1], bz[2], bz[3]);
 }
 static void bar_recheck(void) {
     ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0;
@@ -2025,7 +2048,9 @@ static void bar_update_ex(int mv, int now_) {
         if (mv && ws_ms > 0) {
             switch_until = pend_at = t + ws_ms;
             if (surf && anim != AN_OUT) {
-                if (ws_horiz) { anim = AN_OUT; anim_mv = mv; anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
+                if (ws_dxf || ws_dyf || ws_fade) {   /* away with its desktop: same motion as Hyprland's switch */
+                    anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
+                    anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
                 else { anim = AN_NONE; surf_destroy(); }
             }
             return;
@@ -2038,8 +2063,11 @@ static void bar_update_ex(int mv, int now_) {
     if (!want) { pend_at = 0; anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
     if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
     pend_at = 0; surf_create(); anim = AN_NONE; anim_fade = 0;
-    if (bar_anim == 0 && mv && ws_horiz && ws_ms > 0) { anim = AN_IN; anim_mv = mv; anim_ms = ws_ms; anim_t0 = t; }   /* Window: slide in */
-    else if (bar_appear && bar_appear_ms > 0) { anim = AN_IN; anim_mv = 0; anim_fade = bar_appear == 1; anim_ms = bar_appear_ms; anim_t0 = t; }   /* fade / slide down */
+    if (bar_anim == 0 && mv && ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {   /* Window: in with the new desktop, from the other side */
+        anim = AN_IN; anim_dx = -mv * ws_dxf * bar_w; anim_dy = -mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0; anim_ms = ws_ms; anim_t0 = t; }
+    else if (bar_appear && bar_appear_ms > 0) {   /* fade / slide down */
+        anim = AN_IN; anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
+        anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms; anim_t0 = t; }
     need_draw = 1;
 }
 static void bar_update(void) { bar_update_ex(0, 1); }
