@@ -81,6 +81,9 @@ static int bar_anim, cur_ws, ws_mv;   /* bar_anim: 0 Window, 1 Offset */
 /* "Bar presumed off" ("barPresumedOff"): a desktop you switch to counts as having no bar until the switch animation has
  * finished; nothing changes while it plays (an old bar stays up), then the bar is set for the new desktop at once. */
 static int bar_presumed; static long long switch_until, next_poll;
+/* presumed_hide: we switched desktops with "Bar presumed off" on, so the bar stays off here until something on this
+ * desktop asks for it: the last tiled window closes or floats (tiled -> none), or Super+Space */
+static int presumed_hide, prev_tiled;
 #define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
@@ -858,7 +861,13 @@ static void anim_load(void) {
     free(a);
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "anim_load: ws_ms=%d horiz=%d bezier=%.2f,%.2f,%.2f,%.2f\n", ws_ms, ws_horiz, bz[0], bz[1], bz[2], bz[3]);
 }
-static void bar_recheck(void) { ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0; bar_update_ex(mv, 0); }
+static void bar_recheck(void) {
+    ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0;
+    if (mv) presumed_hide = bar_presumed;
+    else if (prev_tiled && !tiled_here) presumed_hide = 0;
+    prev_tiled = tiled_here;
+    bar_update_ex(mv, 0);
+}
 static char hybuf[8192]; static size_t hylen;
 static void hypr_read(void) {
     ssize_t r = read(hyfd, hybuf + hylen, sizeof hybuf - 1 - hylen);
@@ -2009,7 +2018,7 @@ static void bar_update_ex(int mv, int now_) {
         }
         if (switch_until && t < switch_until) { pend_at = switch_until; return; }
     }
-    int want = visible && !(bar_autohide && tiled_here), cur = surf && anim != AN_OUT;
+    int want = visible && !(bar_autohide && tiled_here) && !(bar_autohide && presumed_hide), cur = surf && anim != AN_OUT;
     if (want && surf && anim == AN_OUT) { anim = AN_NONE; pend_at = 0; need_draw = 1; return; }   /* keep it after all */
     if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
     if (!want) { pend_at = 0; anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
@@ -2121,8 +2130,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (f[isig].revents & POLLIN) {
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
-            if (si.ssi_signo == SIGUSR1) { visible = !visible; bar_update(); }
-            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; bar_update();
+            if (si.ssi_signo == SIGUSR1) { if (visible && presumed_hide && !surf) presumed_hide = 0; else visible = !visible; bar_update(); }
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; prev_tiled = tiled_here; if (!bar_presumed) presumed_hide = 0; bar_update();
                 if (lsurf) { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H); wl_surface_commit(surf); } notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
@@ -2197,7 +2206,7 @@ int main(void) {
     notif_init(); dnd_load();
     ncs_connect();
     hypr_init();
-    anim_load(); tiled_check(); bar_update();
+    anim_load(); tiled_check(); prev_tiled = tiled_here; bar_update();
 
     for (;;) {
         if (pa_retry_at && now_ms() >= pa_retry_at) { pa_retry_at = 0; pa_connect(); }
