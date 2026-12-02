@@ -13,13 +13,13 @@ static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1
 
 /* ------------------------------------------------------------------ prefs */
 enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
-       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, NP };
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, NP };
 static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
-    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff" };
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs" };
 enum { PT_INT, PT_FLOAT, PT_BOOL };
 static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
-    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL };
-static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0 };
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250 };
 static Str extra;   /* keys we don't know, kept as raw JSON text */
 
 static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -140,7 +140,7 @@ static void apply_pref(int k) {
     case P_NIGHTON: case P_NIGHTTEMP: apply_night(); break;
     case P_CLOCK24: case P_SHOWDATE: case P_SHOWSEC: case P_BATPCT: apply_bar(); break;
     case P_BARFONT: apply_bar_font(); break;
-    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: case P_BARPRESUMED: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
+    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: case P_BARPRESUMED: case P_BARAPPEAR: case P_BARAPPEARMS: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
     case P_LOCKMIN: case P_SCREENOFF: apply_idle(); break;
     default: apply_input();
     }
@@ -190,7 +190,8 @@ static Item range(Item i, double lo, double hi, double st) { i.lo = lo; i.hi = h
 static Section sec(const char *name, int n, Item *src) { Section s = { name, xmalloc(sizeof(Item) * (n ? n : 1)), n }; memcpy(s.it, src, sizeof(Item) * n); return s; }
 #define SEC(name, ...) do { Item _t[] = { __VA_ARGS__ }; S[NS++] = sec(name, sizeof _t / sizeof *_t, _t); } while (0)
 static const double LOCKS[] = { 0, 5, 10, 15, 30, 60 }, OFFS[] = { 0, 5, 10, 11, 15, 30, 60 };
-static char *BANIMS[] = { "Window", "Offset" };   /* index = barAnim in prefs.json */
+static char *BANIMS[] = { "Window", "Offset" };
+static char *BAPPEAR[] = { "None", "Fade", "Slide down" };   /* index = barAppear */   /* index = barAnim in prefs.json */
 static char *PMODES[] = { "power-saver", "balanced", "performance" };
 
 static void build(void) {
@@ -228,12 +229,14 @@ static void build(void) {
         PICK("Soft text", "soft", A_PICK_SOFT, "Secondary text."), PICK("Dim", "dim", A_PICK_DIM, "Frames, hints, greyed text."),
         PICK("Lines", "line", A_PICK_LINE, "Borders and muted icons."));
     Item banim = pref("Animation", T_ENUM, P_BARANIM, "How the bar comes back (with Hide with tiled windows). Window: it slides in with the desktop you switch to, like part of it. Offset: it appears once the desktop switch animation has finished. Either way it disappears instantly when a tiled window takes the desktop."); banim.opts = BANIMS; banim.nopts = 2;
+    Item bapp = pref("Appear animation", T_ENUM, P_BARAPPEAR, "How the bar shows up on the same desktop: Super+Space, or when the last tiled window closes. Fade in, or slide down from the top like the bar popups. Desktop switches use Animation."); bapp.opts = BAPPEAR; bapp.nopts = 3;
     SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
         range(pref("Opacity (%)", T_INT, P_BAROPACITY, "How solid the menu bar background is. 0 = fully transparent (text and icons stay solid), 100 = solid."), 0, 100, 10),
         pref("Hide with tiled windows", T_BOOL, P_BARAUTOHIDE, "Hide the menu bar while the current desktop has a tiled window; it comes back on an empty desktop. Floating windows and popups don't count."),
-        banim,
+        banim, bapp,
+        range(pref("Appear duration (ms)", T_INT, P_BARAPPEARMS, "How long the appear animation takes."), 0, 1500, 50),
         pref("Bar presumed off", T_BOOL, P_BARPRESUMED, "Switching desktops always leaves the bar off: a bar that was up slides away with its desktop, and nothing is drawn on the one you switch to. It comes back when that desktop asks for it (its last tiled window closes or floats) or with Super+Space."),
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));
     SEC("Notifications", live("Do Not Disturb", T_BOOL, "test -e ~/.local/state/lite/dnd && echo do-not-disturb", G_DND, S_DND, "Hide notifications."),

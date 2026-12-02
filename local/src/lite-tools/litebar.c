@@ -84,6 +84,10 @@ static int bar_presumed; static long long switch_until, next_poll;
 /* presumed_hide: we switched desktops with "Bar presumed off" on, so the bar stays off here until something on this
  * desktop asks for it: the last tiled window closes or floats (tiled -> none), or Super+Space */
 static int presumed_hide, prev_tiled;
+/* appear animation (2026-12-02): how the bar shows up when it isn't sliding in with a desktop switch (Super+Space, the
+ * last tiled window closing, start-up, after an Offset wait). "barAppear": 0 none, 1 fade, 2 slide down from the top
+ * (like the bar popups); "barAppearMs" duration. Hyprland's default bezier. */
+static int bar_appear = 2, bar_appear_ms = 250, anim_fade;
 #define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
@@ -380,7 +384,14 @@ static void draw(void) {
     if (anim && anim_ms > 0) {   /* slide: shift the finished picture, the uncovered part is see-through */
         double p = (now_ms() - anim_t0) / (double)anim_ms, e = ease(p < 0 ? 0 : p > 1 ? 1 : p), off = anim == AN_IN ? 1 - e : e;
         uint32_t *px = (uint32_t *)b->data;
-        if (anim_mv) {
+        if (anim_fade) {   /* premultiplied ARGB: scale every channel */
+            double q = p < 0 ? 0 : p > 1 ? 1 : p, vis = q * q * (3 - 2 * q);   /* fade: even ease-in-out (the front-loaded bezier made it a pop) */
+            unsigned f = (unsigned)(vis * 256 + .5); if (f > 256) f = 256;
+            for (size_t i = 0, n = (size_t)bar_w * BAR_H; i < n; i++) {
+                uint32_t c = px[i];
+                px[i] = (((c >> 24) * f >> 8) << 24) | ((((c >> 16) & 255) * f >> 8) << 16) | ((((c >> 8) & 255) * f >> 8) << 8) | ((c & 255) * f >> 8);
+            }
+        } else if (anim_mv) {
             int dx = (int)((anim == AN_OUT ? anim_mv : -anim_mv) * off * bar_w + (anim_mv > 0 ? .5 : -.5));
             if (dx > bar_w) dx = bar_w;
             if (dx < -bar_w) dx = -bar_w;
@@ -748,6 +759,9 @@ static void settings_load(void) {
         bar_anim = 0; bar_presumed = 0;
         if ((o = strstr(t, "\"barAnim\":"))) bar_anim = atoi(o + 10) == 1;
         if ((o = strstr(t, "\"barPresumedOff\":"))) { o += 17; while (*o == ' ') o++; bar_presumed = !strncmp(o, "true", 4); }
+        bar_appear = 2; bar_appear_ms = 250;
+        if ((o = strstr(t, "\"barAppear\":"))) { int v = atoi(o + 12); bar_appear = v < 0 || v > 2 ? 2 : v; }
+        if ((o = strstr(t, "\"barAppearMs\":"))) { int v = atoi(o + 14); bar_appear_ms = v < 0 ? 0 : v > 3000 ? 3000 : v; }
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -2023,8 +2037,9 @@ static void bar_update_ex(int mv, int now_) {
     if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
     if (!want) { pend_at = 0; anim = AN_NONE; surf_destroy(); return; }   /* hide: instantly */
     if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
-    pend_at = 0; surf_create(); anim = AN_NONE;
+    pend_at = 0; surf_create(); anim = AN_NONE; anim_fade = 0;
     if (bar_anim == 0 && mv && ws_horiz && ws_ms > 0) { anim = AN_IN; anim_mv = mv; anim_ms = ws_ms; anim_t0 = t; }   /* Window: slide in */
+    else if (bar_appear && bar_appear_ms > 0) { anim = AN_IN; anim_mv = 0; anim_fade = bar_appear == 1; anim_ms = bar_appear_ms; anim_t0 = t; }   /* fade / slide down */
     need_draw = 1;
 }
 static void bar_update(void) { bar_update_ex(0, 1); }
