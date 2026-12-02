@@ -873,7 +873,7 @@ static void hypr_read(void) {
     }
     hylen = strlen(s); memmove(hybuf, s, hylen);
     if (hylen >= sizeof hybuf - 1) hylen = 0;
-    if (recheck && bar_autohide) { ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0; bar_update_ex(mv, mv != 0); }
+    if (recheck && bar_autohide) { ws_mv = 0; tiled_check(); int mv = ws_mv; ws_mv = 0; bar_update_ex(mv, 0); }
 }
 
 /* ---------------------------------------------------------------- tray: items */
@@ -1437,7 +1437,7 @@ static void np_update(void) {   /* (re)create / resize / drop the surface after 
         np_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, np_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "notifications");
         zwlr_layer_surface_v1_add_listener(np_ls, &np_lis, NULL);
         zwlr_layer_surface_v1_set_anchor(np_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_margin(np_ls, 10, 10, 0, 0);   /* below the bar (its exclusive zone), like mako's margin=10 */
+        zwlr_layer_surface_v1_set_margin(np_ls, 10 + (bar_autohide && surf ? BAR_H : 0), 10, 0, 0);   /* auto-hide: the bar reserves no strip */   /* below the bar (its exclusive zone), like mako's margin=10 */
         np_configured = 0; np_busy = 0; np_w = np_h = 0;
     }
     int h = np_total_h();
@@ -1973,7 +1973,9 @@ static void surf_create(void) {
     zwlr_layer_surface_v1_add_listener(lsurf, &ls_lis, NULL);
     zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_size(lsurf, 0, BAR_H);
-    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, BAR_H);
+    /* with auto-hide the bar only lives on desktops without tiled windows, so it reserves no strip: otherwise the
+     * windows of the desktop you leave shrink for it during the switch (2026-12-02) */
+    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H);
     wl_surface_commit(surf);
     configured = 0;
 }
@@ -2096,7 +2098,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
         struct signalfd_siginfo si;
         while (read(sigfd, &si, sizeof si) == sizeof si) {
             if (si.ssi_signo == SIGUSR1) { visible = !visible; bar_update(); }
-            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; bar_update(); notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; bar_update();
+                if (lsurf) { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H); wl_surface_commit(surf); } notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
