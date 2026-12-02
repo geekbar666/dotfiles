@@ -2040,7 +2040,15 @@ static void surf_destroy(void) {
 /* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 /* the bar is going away: its popups (Settings, Wi-Fi, tray menus... every ds-popup window) and hover panel go too */
-static void bar_hiding(void) { spawn("dsh close"); tip_hide(); tip_kind = -1; }
+static void pop_close(void) {   /* popups slide up in the bar's own close time */
+    char c[64]; snprintf(c, sizeof c, "dsh close %d", bar_appear && bar_appear_ms > 0 ? bar_appear_ms : 230); spawn(c);
+}
+static void bar_hiding(void) { pop_close(); tip_hide(); tip_kind = -1; }
+/* popups first, then the bar (2026-12-02): when the bar closes on the same desktop and popups are open, they're asked
+ * to close (they slide up behind the bar) and the bar waits until they're gone (at most POPWAIT_MS) */
+#define POPWAIT_MS 1500
+static long long popwait_until; static int pop_force;
+static int popups_exist(void) { char *c = hypr_ask("j/clients"); int r = c && strstr(c, "\"class\": \"ds-popup\"") != NULL; free(c); return r; }
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "%lld update mv=%d now=%d vis=%d tiled=%d presumed_hide=%d surf=%d anim=%d pend=%d\n", t % 100000, mv, now_, visible, tiled_here, presumed_hide, surf != NULL, anim, pend_at != 0);
@@ -2065,9 +2073,11 @@ static void bar_update_ex(int mv, int now_) {
     if (want && surf && anim == AN_OUT) {   /* wanted again while leaving: turn around from where it is */
         long long el = t - anim_t0; if (el > anim_ms) el = anim_ms;
         anim = AN_IN; anim_t0 = t - (anim_ms - el); pend_at = 0; need_draw = 1; return; }
-    if (want == cur) { pend_at = 0; return; }   /* nothing to change (also cancels an Offset wait) */
+    if (want == cur) { pend_at = 0; popwait_until = 0; return; }   /* nothing to change (also cancels an Offset / popup wait) */
     if (!want) {   /* hide: a desktop switch takes it instantly; otherwise the appear animation backwards (2026-12-02) */
-        pend_at = 0; bar_hiding();
+        pend_at = 0;
+        if (!mv && !pop_force && popups_exist()) { if (!popwait_until) { pop_close(); popwait_until = t + bar_appear_ms + POPWAIT_MS; } return; }
+        popwait_until = 0; bar_hiding();
         if (!mv && bar_appear && bar_appear_ms > 0) {
             long long el = anim == AN_IN ? t - anim_t0 : anim_ms;   /* closing while still appearing: reverse from there */
             anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
@@ -2093,6 +2103,7 @@ static void anim_tick(void) {
     long long t = now_ms();
     if (anim == AN_OUT && t - anim_t0 >= anim_ms) { surf_destroy(); anim = AN_NONE; }
     if (pend_at && t >= pend_at) { pend_at = 0; switch_until = 0; bar_update_ex(0, 1); }
+    if (popwait_until && (t >= popwait_until || !popups_exist())) { popwait_until = 0; pop_force = 1; bar_update_ex(0, 1); pop_force = 0; }
     if (bar_autohide && t >= next_poll) { next_poll = t + POLL_MS; bar_recheck(); }
     if (!anim) return;
     if (t - anim_t0 >= anim_ms) { if (anim == AN_OUT) surf_destroy(); anim = AN_NONE; }
@@ -2170,6 +2181,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (ncs_retry_at) to = min_to(to, ncs_retry_at > now ? (int)(ncs_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
     if (anim) to = min_to(to, 8);
+    if (popwait_until) to = min_to(to, 40);
     if (bar_autohide) to = min_to(to, next_poll > now ? (int)(next_poll - now) : 0);
     if (pend_at) to = min_to(to, pend_at > now ? (int)(pend_at - now) : 0);
     if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);

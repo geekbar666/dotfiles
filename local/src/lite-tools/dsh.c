@@ -60,6 +60,7 @@ static int bar_height(void) {
 /* close a popup by sliding it back up behind the bar (the reverse of its "slide top" open), then closing it
  * (2026-11-30). Hyprland's own close animation doesn't play for these windows, so we move it off-screen first. */
 #define SLIDE_MS 230
+static int slide_ms = SLIDE_MS;   /* `dsh close MS`: litebar passes the bar's close duration so popups take as long (2026-12-02) */
 static int slide_up(const char *addr) {   /* returns 1 if the window was found and moved */
     static Clients cs; get_clients(&cs);
     for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].addr, addr)) {
@@ -81,7 +82,7 @@ static void close_popup(const char *addr, int wait) {
         if (pid > 0) waitpid(pid, NULL, 0);
         return;
     }
-    if (slide_up(addr)) sleep_ms(SLIDE_MS);
+    if (slide_up(addr)) sleep_ms(slide_ms);
     hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", addr);
 }
 /* dsh slideup TITLE: our TUIs call this when they quit by themselves (lt.h), before the window goes */
@@ -240,7 +241,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | close | cursor | activeclass\n", stderr); return 2; }
     if (!strcmp(argv[1], "popup")) return cmd_popup(argc - 2, argv + 2);
     if (!strcmp(argv[1], "watch") && argc > 2) return cmd_watch(argv[2]);
-    if (!strcmp(argv[1], "close")) return cmd_close();
+    if (!strcmp(argv[1], "close")) { if (argc > 2 && atoi(argv[2]) > 0) slide_ms = atoi(argv[2]); return cmd_close(); }
     if (!strcmp(argv[1], "slideup") && argc > 2) return cmd_slideup(argv[2]);
     if (!strcmp(argv[1], "cursor")) { int x, y; unsetenv("DS_CURSOR"); cursorpos(&x, &y); printf("%d,%d\n", x, y); return 0; }
     if (!strcmp(argv[1], "activeclass")) {
