@@ -2,7 +2,8 @@
 # Columns + clickable headers are drawn by init.lua. Delete this file + init.lua to undo.
 [mgr]
 ratio          = [ 0, 3, 2 ]
-sort_by        = "natural"
+sort_by        = "mtime"   # opens on Date modified, newest first (2026-12-03)
+sort_reverse   = true
 sort_dir_first = true
 linemode       = "none"
 
