@@ -5,6 +5,7 @@
  *   dsh cursor              print "x,y"
  *   dsh activeclass         print the focused window's class */
 #include "lt.h"
+#include <sys/file.h>
 
 typedef struct { char addr[64], cls[128], title[512]; } Client;
 typedef struct { Client c[256]; int n; } Clients;
@@ -60,7 +61,66 @@ static int bar_height(void) {
 /* close a popup by sliding it back up behind the bar (the reverse of its "slide top" open), then closing it
  * (2026-11-30). Hyprland's own close animation doesn't play for these windows, so we move it off-screen first. */
 #define SLIDE_MS 230
-static int slide_ms = SLIDE_MS;   /* `dsh close MS`: litebar passes the bar's close duration so popups take as long (2026-12-02) */
+/* close time (2026-12-03): "popupCloseMs" in ~/.config/lite/prefs.json (System Preferences › Menu Bar › Popup close
+ * duration); `dsh close MS [linear]` overrides it (litebar, closing popups as part of its own close) */
+static int slide_ms = -1, slide_lin;
+static int popup_close_ms(void) {
+    if (slide_ms >= 0) return slide_ms;
+    char p[1100]; snapf(p, sizeof p, "%s/.config/lite/prefs.json", getenv("HOME") ? getenv("HOME") : "");
+    char *t = slurp(p), *o; int ms = SLIDE_MS;
+    if (t && (o = strstr(t, "\"popupCloseMs\":"))) { ms = atoi(o + 15); if (ms < 0) ms = 0; if (ms > 3000) ms = 3000; }
+    free(t); return slide_ms = ms;
+}
+/* Hyprland moves the window with its own windowsMove animation (it inherits the global 800 ms), so the popup only got
+ * part of the way up before we closed it. While popups slide up, windowsMove is set to our time; the last close running
+ * puts the old values back (count + saved values in $XDG_RUNTIME_DIR/dsh-moveanim, under flock). */
+typedef struct { char name[64], bez[64]; double speed; int over, en; } Anim;
+typedef struct { Anim a[128]; int n; } Anims;
+static void anims_cb(void *ctx, char path[][128], int d, const char *v, int s) {
+    Anims *as = ctx; (void)s;
+    if (d != 3 || strcmp(path[0], "0")) return;
+    int i = atoi(path[1]); if (i < 0 || i >= 128) return;
+    if (i >= as->n) { for (int k = as->n; k <= i; k++) memset(&as->a[k], 0, sizeof(Anim)); as->n = i + 1; }
+    Anim *a = &as->a[i];
+    if (!strcmp(path[2], "name")) snapf(a->name, 64, "%s", v);
+    else if (!strcmp(path[2], "bezier")) snapf(a->bez, 64, "%s", v);
+    else if (!strcmp(path[2], "speed")) a->speed = atof(v);
+    else if (!strcmp(path[2], "overridden")) a->over = !strcmp(v, "true");
+    else if (!strcmp(path[2], "enabled")) a->en = !strcmp(v, "true");
+}
+static int moveanim_lock(char *path, size_t n) {
+    const char *rt = getenv("XDG_RUNTIME_DIR"); snapf(path, n, "%s/dsh-moveanim", rt && *rt ? rt : "/tmp");
+    char lk[1200]; snapf(lk, sizeof lk, "%s.lock", path);
+    int fd = open(lk, O_RDWR | O_CREAT, 0600); if (fd >= 0) flock(fd, LOCK_EX);
+    return fd;
+}
+static void moveanim_set(int ms) {
+    char path[1100]; int fd = moveanim_lock(path, sizeof path);
+    char *st = slurp(path); int cnt = 0; if (st) cnt = atoi(st);
+    if (cnt <= 0) {   /* first one: remember what windowsMove does now (its own values or what it inherits) */
+        static Anims as; as.n = 0; char *j = hypr("j/animations"); json_walk(j, anims_cb, &as); free(j);
+        const char *chain[] = { "windowsMove", "windows", "global" }; Anim *e = NULL;
+        for (int c = 0; c < 3 && !e; c++) for (int i = 0; i < as.n; i++) if (!strcmp(as.a[i].name, chain[c]) && as.a[i].over) { e = &as.a[i]; break; }
+        char o[256]; snapf(o, sizeof o, "1 %s %.2f %s\n", e && e->en ? "true" : "false", e ? e->speed : 8.0, e && *e->bez ? e->bez : "default");
+        spit(path, o);
+    } else {
+        char o[256]; const char *sp = strchr(st, ' '); snapf(o, sizeof o, "%d%s", cnt + 1, sp ? sp : "\n"); spit(path, o);
+    }
+    free(st);
+    hyprf("eval hl.animation({ leaf = \"windowsMove\", enabled = true, speed = %.2f, bezier = \"%s\" })", ms / 100.0, slide_lin ? "linear" : "default");
+    if (fd >= 0) close(fd);
+}
+static void moveanim_restore(void) {
+    char path[1100]; int fd = moveanim_lock(path, sizeof path);
+    char *st = slurp(path); int cnt = 0; char en[16] = "true", bez[64] = "default"; double sp = 8;
+    if (st) sscanf(st, "%d %15s %lf %63s", &cnt, en, &sp, bez);
+    if (cnt <= 1) {
+        if (st) hyprf("eval hl.animation({ leaf = \"windowsMove\", enabled = %s, speed = %.2f, bezier = \"%s\" })", en, sp, bez);
+        unlink(path);
+    } else { char o[256]; const char *r = strchr(st, ' '); snapf(o, sizeof o, "%d%s", cnt - 1, r ? r : "\n"); spit(path, o); }
+    free(st);
+    if (fd >= 0) close(fd);
+}
 static int slide_up(const char *addr) {   /* returns 1 if the window was found and moved */
     static Clients cs; get_clients(&cs);
     for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].addr, addr)) {
@@ -75,6 +135,12 @@ static int slide_up(const char *addr) {   /* returns 1 if the window was found a
     }
     return 0;
 }
+/* slide up in exactly the close time, then close (0 ms: close at once) */
+static void slide_close(const char *addr, int and_close) {
+    int ms = popup_close_ms();
+    if (ms > 0) { moveanim_set(ms); if (slide_up(addr)) sleep_ms(ms); moveanim_restore(); }
+    if (and_close) hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", addr);
+}
 static void close_popup(const char *addr, int wait) {
     if (!wait) {   /* detached, so a new popup can open meanwhile */
         pid_t pid = fork();
@@ -82,14 +148,13 @@ static void close_popup(const char *addr, int wait) {
         if (pid > 0) waitpid(pid, NULL, 0);
         return;
     }
-    if (slide_up(addr)) sleep_ms(slide_ms);
-    hyprf("dispatch hl.dsp.window.close({ window = \"address:%s\" })", addr);
+    slide_close(addr, 1);
 }
 /* dsh slideup TITLE: our TUIs call this when they quit by themselves (lt.h), before the window goes */
 static int cmd_slideup(const char *title) {
     static Clients cs; get_clients(&cs);
     for (int i = 0; i < cs.n; i++)
-        if (!strcmp(cs.c[i].cls, "ds-popup") && !strcmp(cs.c[i].title, title)) { if (slide_up(cs.c[i].addr)) sleep_ms(SLIDE_MS); return 0; }
+        if (!strcmp(cs.c[i].cls, "ds-popup") && !strcmp(cs.c[i].title, title)) { slide_close(cs.c[i].addr, 0); return 0; }
     return 0;
 }
 
@@ -241,7 +306,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | close | cursor | activeclass\n", stderr); return 2; }
     if (!strcmp(argv[1], "popup")) return cmd_popup(argc - 2, argv + 2);
     if (!strcmp(argv[1], "watch") && argc > 2) return cmd_watch(argv[2]);
-    if (!strcmp(argv[1], "close")) { if (argc > 2 && atoi(argv[2]) > 0) slide_ms = atoi(argv[2]); return cmd_close(); }
+    if (!strcmp(argv[1], "close")) { if (argc > 2) { slide_ms = atoi(argv[2]); if (slide_ms < 0) slide_ms = 0; } slide_lin = argc > 3 && !strcmp(argv[3], "linear"); return cmd_close(); }
     if (!strcmp(argv[1], "slideup") && argc > 2) return cmd_slideup(argv[2]);
     if (!strcmp(argv[1], "cursor")) { int x, y; unsetenv("DS_CURSOR"); cursorpos(&x, &y); printf("%d,%d\n", x, y); return 0; }
     if (!strcmp(argv[1], "activeclass")) {

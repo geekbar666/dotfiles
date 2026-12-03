@@ -469,7 +469,7 @@ static void tui_rollup(void) {
     const char *pp = getenv("LT_POPUP");
     if (done || !tui_on || !pp || !*pp) return;
     done = 1;
-    int rc; free(RUN(0, 1000, &rc, "dsh", "slideup", (char *)pp));
+    int rc; free(RUN(0, 3500, &rc, "dsh", "slideup", (char *)pp));
 }
 /* frame on the window edge (grey), title at top-left (bold), hint at bottom-right (grey) */
 static void frame(const char *title, const char *hint) {

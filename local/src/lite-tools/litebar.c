@@ -97,6 +97,8 @@ static int bar_appear = 2, bar_appear_ms = 250, bar_appear_lin, anim_fade;
 /* "barPopHalf": with popups open, they and the bar each take half the close time, so the whole close lasts as long as
  * the bar closing alone */
 static int bar_pop_half;
+/* "popupCloseMs": how long a bar popup takes to slide up when it closes (dsh reads it too), 2026-12-03 */
+static int pop_close_ms = 230, pop_used_ms;
 #define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
@@ -774,6 +776,8 @@ static void settings_load(void) {
         if ((o = strstr(t, "\"barAppearMs\":"))) { int v = atoi(o + 14); bar_appear_ms = v < 0 ? 0 : v > 3000 ? 3000 : v; }
         bar_appear_lin = (o = strstr(t, "\"barAppearCurve\":")) && atoi(o + 17) == 1;
         bar_pop_half = (o = strstr(t, "\"barPopHalf\":")) && (o += 13, strncmp(o + strspn(o, " "), "true", 4) == 0);
+        pop_close_ms = 230;
+        if ((o = strstr(t, "\"popupCloseMs\":"))) { int v = atoi(o + 15); pop_close_ms = v < 0 ? 0 : v > 3000 ? 3000 : v; }
         free(t);
     }
     if (px >= 8 && px <= 40 && (px != font_px || !font)) { font_px = px; font_load(); }
@@ -2044,14 +2048,20 @@ static void surf_destroy(void) {
 /* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
  * (direction the workspace content moves). now_: show right away (start-up, Super+Space, settings, Offset wait done). */
 /* the bar is going away: its popups (Settings, Wi-Fi, tray menus... every ds-popup window) and hover panel go too */
-static void pop_close(void) {   /* popups slide up in the bar's own close time */
-    int ms = bar_appear && bar_appear_ms > 0 ? bar_appear_ms : 230; if (bar_pop_half) ms = ms / 2 > 0 ? ms / 2 : 1;
-    char c[64]; snprintf(c, sizeof c, "dsh close %d", ms); spawn(c);
+/* with_bar: the bar closes right after them. Share close time on: popups get the first half of the bar's close time
+ * (same curve), the bar the rest, so the two add up to the bar's close time exactly. Otherwise popups take their own
+ * Popup close duration. Returns the popups' time (2026-12-03). */
+static int bar_close_ms(void) { return bar_appear && bar_appear_ms > 0 ? bar_appear_ms : 0; }
+static int pop_close_ex(int with_bar) {
+    int ms = pop_close_ms, lin = 0;
+    if (with_bar && bar_pop_half) { ms = bar_close_ms() / 2; lin = bar_appear_lin; }
+    char c[64]; snprintf(c, sizeof c, "dsh close %d%s", ms, lin ? " linear" : ""); spawn(c);
+    return ms;
 }
-static void bar_hiding(void) { pop_close(); tip_hide(); tip_kind = -1; }
+static void bar_hiding(int popups_done) { if (!popups_done) pop_close_ex(0); tip_hide(); tip_kind = -1; }
 /* popups first, then the bar (2026-12-02): when the bar closes on the same desktop and popups are open, they're asked
- * to close (they slide up behind the bar) and the bar waits until they're gone (at most POPWAIT_MS) */
-#define POPWAIT_MS 1500
+ * to close (they slide up behind the bar) and the bar starts its own close when their time is up (2026-12-03: a set
+ * time, not polling for them to be gone, so popups + bar add up exactly) */
 static long long popwait_until; static int pop_force, pop_waited;   /* pop_waited: this close waited for popups */
 static int popups_exist(void) { char *c = hypr_ask("j/clients"); int r = c && strstr(c, "\"class\": \"ds-popup\"") != NULL; free(c); return r; }
 static void bar_update_ex(int mv, int now_) {
@@ -2064,7 +2074,7 @@ static void bar_update_ex(int mv, int now_) {
         if (mv && ws_ms > 0) {
             switch_until = pend_at = t + ws_ms;
             if (surf && anim != AN_OUT) {
-                bar_hiding();
+                bar_hiding(0);
                 if (ws_dxf || ws_dyf || ws_fade) {   /* away with its desktop: same motion as Hyprland's switch */
                     anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
                     anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
@@ -2081,13 +2091,15 @@ static void bar_update_ex(int mv, int now_) {
     if (want == cur) { pend_at = 0; popwait_until = 0; pop_waited = 0; return; }   /* nothing to change (also cancels an Offset / popup wait) */
     if (!want) {   /* hide: a desktop switch takes it instantly; otherwise the appear animation backwards (2026-12-02) */
         pend_at = 0;
-        if (!mv && !pop_force && popups_exist()) { if (!popwait_until) { pop_close(); popwait_until = t + bar_appear_ms + POPWAIT_MS; pop_waited = 1; } return; }
-        popwait_until = 0; bar_hiding();   /* popups already asked to close: harmless */
+        if (!mv && !pop_force && popups_exist()) {   /* the bar starts exactly when the popups' time is up */
+            if (!popwait_until) { pop_used_ms = pop_close_ex(1); popwait_until = t + (pop_used_ms > 0 ? pop_used_ms : 1); pop_waited = 1; }
+            return; }
+        popwait_until = 0; bar_hiding(pop_waited);
         if (!mv && bar_appear && bar_appear_ms > 0) {
             long long el = anim == AN_IN ? t - anim_t0 : anim_ms;   /* closing while still appearing: reverse from there */
             anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
             anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms;
-            if (pop_waited && bar_pop_half) { anim_ms = bar_appear_ms / 2 > 0 ? bar_appear_ms / 2 : 1; el = anim_ms; }   /* popups had the first half */
+            if (pop_waited && bar_pop_half) { anim_ms = bar_appear_ms - pop_used_ms > 0 ? bar_appear_ms - pop_used_ms : 1; el = anim_ms; }   /* popups had the first half */
             if (el > anim_ms) el = anim_ms;
             anim = AN_OUT; anim_t0 = t - (anim_ms - el); need_draw = 1; pop_waited = 0;
             zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);   /* windows take the strip now */
@@ -2109,7 +2121,7 @@ static void anim_tick(void) {
     long long t = now_ms();
     if (anim == AN_OUT && t - anim_t0 >= anim_ms) { surf_destroy(); anim = AN_NONE; }
     if (pend_at && t >= pend_at) { pend_at = 0; switch_until = 0; bar_update_ex(0, 1); }
-    if (popwait_until && (t >= popwait_until || !popups_exist())) { popwait_until = 0; pop_force = 1; bar_update_ex(0, 1); pop_force = 0; }
+    if (popwait_until && t >= popwait_until) { popwait_until = 0; pop_force = 1; bar_update_ex(0, 1); pop_force = 0; }
     if (bar_autohide && t >= next_poll) { next_poll = t + POLL_MS; bar_recheck(); }
     if (!anim) return;
     if (t - anim_t0 >= anim_ms) { if (anim == AN_OUT) surf_destroy(); anim = AN_NONE; }
@@ -2187,7 +2199,7 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
     if (ncs_retry_at) to = min_to(to, ncs_retry_at > now ? (int)(ncs_retry_at - now) : 0);
     if (need_draw && configured) to = min_to(to, 0);
     if (anim) to = min_to(to, 8);
-    if (popwait_until) to = min_to(to, 40);
+    if (popwait_until) to = min_to(to, popwait_until > now ? (int)(popwait_until - now) : 0);
     if (bar_autohide) to = min_to(to, next_poll > now ? (int)(next_poll - now) : 0);
     if (pend_at) to = min_to(to, pend_at > now ? (int)(pend_at - now) : 0);
     if (tip_due) to = min_to(to, tip_due > now ? (int)(tip_due - now) : 0);
