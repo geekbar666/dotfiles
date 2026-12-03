@@ -85,7 +85,7 @@ static double desk_dx, desk_dy; static int desk_fade, desk_ms; static long long 
 static long long anim_t0, pend_at; static int anim_ms;
 static int ws_ms = 800; static double bz[4] = { 0, .75, .15, 1 };
 /* Hyprland's workspaces style as motion: fraction of the screen width / height it moves, and whether it fades */
-static double ws_dxf = 1, ws_dyf, scr_h = 1080; static int ws_fade;
+static double ws_dxf = 1, ws_dyf, scr_h = 1080, scr_w = 1920; static int ws_fade;
 static int bar_anim, cur_ws, ws_mv, prev_ws;   /* bar_anim: 0 Window, 1 Offset */
 /* "Bar presumed off" ("barPresumedOff"): a desktop you switch to counts as having no bar until the switch animation has
  * finished; nothing changes while it plays (an old bar stays up), then the bar is set for the new desktop at once. */
@@ -105,6 +105,8 @@ static int pop_close_ms = 230, pop_used_ms;
 #define POLL_MS 250   /* Hyprland 0.55 sends no event for floating <-> tiled, so auto-hide also re-checks this often */
 static void bar_update_ex(int mv, int now_);
 static double ease(double x);
+/* the appear "slide" (2026-12-03: toward whichever screen edge the bar is on) */
+static void appear_vec(void);
 #define C_GREY    th_line
 #define C_DIM     th_dim
 #define TIP_DELAY 300   /* ms of hovering before the panel shows */
@@ -166,6 +168,13 @@ static struct wp_cursor_shape_device_v1 *cshape;
 static struct wl_surface *surf;
 static struct zwlr_layer_surface_v1 *lsurf;
 static int bar_w, configured, visible = 1, need_draw = 1;
+/* bar position (2026-12-03): "barPos" in prefs.json, 0 top, 1 bottom, 2 left, 3 right (System Preferences › Menu Bar ›
+ * Position). The bar is always drawn as one horizontal strip (bar_w long, BAR_H thick); on the sides Wayland's buffer
+ * transform turns it a quarter turn clockwise, so its start (logo) is at the top and its text reads downwards.
+ * Animation offsets (anim_dx/dy, desk_dx/dy) are in screen directions and turned into strip directions in draw(). */
+static int bar_pos;
+#define BAR_VERT (bar_pos >= 2)
+#define VERT_TF WL_OUTPUT_TRANSFORM_270   /* (90 came out counter-clockwise: logo at the bottom) */
 static struct fcft_font *font;
 
 typedef struct { struct wl_buffer *wb; pixman_image_t *img; void *data; size_t size; int w, busy; } Buf;
@@ -403,7 +412,9 @@ static void draw(void) {
         }
         if (desk_ms > 0) { double p = (now_ms() - desk_t0) / (double)desk_ms; p = p < 0 ? 0 : p > 1 ? 1 : p; dp = ease(p); }
         uint32_t *px = (uint32_t *)b->data;
-        double fy = off * anim_dy + dp * desk_dy, fx = off * anim_dx + dp * desk_dx; int dy = (int)(fy < 0 ? fy - .5 : fy + .5), dx = (int)(fx < 0 ? fx - .5 : fx + .5);
+        double fy = off * anim_dy + dp * desk_dy, fx = off * anim_dx + dp * desk_dx;
+        if (BAR_VERT) { double sx = fx; fx = fy; fy = -sx; }   /* turned a quarter clockwise: screen down = strip right, screen right = strip up */
+        int dy = (int)(fy < 0 ? fy - .5 : fy + .5), dx = (int)(fx < 0 ? fx - .5 : fx + .5);
         if (dy > BAR_H) dy = BAR_H;
         if (dy < -BAR_H) dy = -BAR_H;
         if (dx > bar_w) dx = bar_w;
@@ -776,7 +787,8 @@ static void settings_load(void) {
         char *o = strstr(t, "\"barOpacity\":");
         if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
         if ((o = strstr(t, "\"barAutoHide\":"))) { o += 14; while (*o == ' ') o++; bar_autohide = !strncmp(o, "true", 4); }
-        bar_anim = 0; bar_presumed = 0;
+        bar_anim = 0; bar_presumed = 0; bar_pos = 0;
+        if ((o = strstr(t, "\"barPos\":"))) { int v = atoi(o + 9); bar_pos = v < 0 || v > 3 ? 0 : v; }
         if ((o = strstr(t, "\"barAnim\":"))) bar_anim = atoi(o + 10) == 1;
         if ((o = strstr(t, "\"barPresumedOff\":"))) { o += 17; while (*o == ' ') o++; bar_presumed = !strncmp(o, "true", 4); }
         bar_appear = 2; bar_appear_ms = 250;
@@ -907,9 +919,10 @@ static void anim_load(void) {
              if (ok) memcpy(bz, q, sizeof q); }
     free(a);
     if ((a = hypr_ask("j/monitors"))) {   /* logical screen height, for vertical desktop slides */
-        char *h = strstr(a, "\"height\":"), *sc = strstr(a, "\"scale\":");
-        double hh = h ? atof(h + 9) : 0, ss = sc ? atof(sc + 8) : 1;
+        char *h = strstr(a, "\"height\":"), *sc = strstr(a, "\"scale\":"), *wd = strstr(a, "\"width\":");
+        double hh = h ? atof(h + 9) : 0, ss = sc ? atof(sc + 8) : 1, ww = wd ? atof(wd + 8) : 0;
         if (hh > 0) scr_h = hh / (ss > 0 ? ss : 1);
+        if (ww > 0) scr_w = ww / (ss > 0 ? ss : 1);
         free(a);
     }
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "anim_load: ws_ms=%d dx=%.2f dy=%.2f fade=%d scr_h=%.0f bezier=%.2f,%.2f,%.2f,%.2f\n", ws_ms, ws_dxf, ws_dyf, ws_fade, scr_h, bz[0], bz[1], bz[2], bz[3]);
@@ -1505,7 +1518,7 @@ static void np_update(void) {   /* (re)create / resize / drop the surface after 
         np_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, np_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "notifications");
         zwlr_layer_surface_v1_add_listener(np_ls, &np_lis, NULL);
         zwlr_layer_surface_v1_set_anchor(np_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_margin(np_ls, 10 + (bar_autohide && surf ? BAR_H : 0), 10, 0, 0);   /* auto-hide: the bar reserves no strip */   /* below the bar (its exclusive zone), like mako's margin=10 */
+        zwlr_layer_surface_v1_set_margin(np_ls, 10 + (bar_autohide && surf && bar_pos == 0 ? BAR_H : 0), 10 + (bar_autohide && surf && bar_pos == 3 ? BAR_H : 0), 0, 0);   /* auto-hide: the bar reserves no strip */   /* below the bar (its exclusive zone), like mako's margin=10 */
         np_configured = 0; np_busy = 0; np_w = np_h = 0;
     }
     int h = np_total_h();
@@ -1877,6 +1890,13 @@ static void tip_render(pixman_image_t *img, Row *rows, int n, int w, int h) {
         }
     }
 }
+/* the hover panel sits against the bar on the screen side: anchored to the bar's edge, `pos` along it (2026-12-03) */
+static void tip_margin(int pos) {
+    if (bar_pos == 0) zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, pos);
+    else if (bar_pos == 1) zwlr_layer_surface_v1_set_margin(tip_ls, 0, 0, BAR_H, pos);
+    else if (bar_pos == 2) zwlr_layer_surface_v1_set_margin(tip_ls, pos, 0, 0, BAR_H);
+    else zwlr_layer_surface_v1_set_margin(tip_ls, pos, BAR_H, 0, 0);
+}
 static void tip_draw(void) {
     if (!tip_surf || !tip_configured || tip_busy) { tip_dirty = 1; return; }
     tip_dirty = 0;
@@ -1884,12 +1904,13 @@ static void tip_draw(void) {
     int n = tip_rows(rows);
     if (!n) { tip_hide(); return; }
     int w, h; tip_layout(rows, n, &w, &h);
-    int left = (tip_x0 + tip_x1) / 2 - w / 2;
-    if (left + w > bar_w) left = bar_w - w;
+    int along = BAR_VERT ? h : w;   /* the panel's size along the bar */
+    int left = (tip_x0 + tip_x1) / 2 - along / 2;
+    if (left + along > bar_w) left = bar_w - along;
     if (left < 0) left = 0;
     if (w != tip_w || h != tip_h) {   /* new size: ask for it, draw after the compositor's configure */
         zwlr_layer_surface_v1_set_size(tip_ls, w, h);
-        zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, left);
+        tip_margin(left);
         tip_w = w; tip_h = h; tip_configured = 0;
         wl_surface_commit(tip_surf);
         return;
@@ -1906,7 +1927,7 @@ static void tip_draw(void) {
     pixman_image_t *img = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, tip_data, stride);
     tip_render(img, rows, n, w, h);
     pixman_image_unref(img);
-    zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, left);
+    tip_margin(left);
     wl_surface_attach(tip_surf, tip_wb, 0, 0);
     wl_surface_damage_buffer(tip_surf, 0, 0, w, h);
     wl_surface_commit(tip_surf);
@@ -1927,7 +1948,9 @@ static void tip_show(void) {
     wl_surface_set_input_region(tip_surf, none); wl_region_destroy(none);
     tip_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, tip_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "litebar-tip");
     zwlr_layer_surface_v1_add_listener(tip_ls, &tip_lis, NULL);
-    zwlr_layer_surface_v1_set_anchor(tip_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_anchor(tip_ls, bar_pos == 1 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT :
+                                     bar_pos == 3 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT :
+                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
     zwlr_layer_surface_v1_set_exclusive_zone(tip_ls, -1);
     zwlr_layer_surface_v1_set_size(tip_ls, 1, 1);
     tip_w = tip_h = 1; tip_configured = 0; tip_busy = 0; tip_refresh = now_ms() + 2000;
@@ -1967,7 +1990,7 @@ static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_su
     ptr_on_desk = 0;
     if (s && s == np_surf) { ptr_on_np = 1; np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
     ptr_on_np = 0;
-    ptr_in = 1; ptr_x = wl_fixed_to_int(x);
+    ptr_in = 1; ptr_x = wl_fixed_to_int(BAR_VERT ? y : x);
     update_hover();
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
@@ -1980,7 +2003,7 @@ static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl
     (void)d; (void)p; (void)t;
     if (ptr_on_desk) return;
     if (ptr_on_np) { np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
-    ptr_x = wl_fixed_to_int(x); update_hover();
+    ptr_x = wl_fixed_to_int(BAR_VERT ? y : x); update_hover();
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
     (void)d; (void)p; (void)serial; (void)t;
@@ -2027,11 +2050,11 @@ static const struct wl_registry_listener reg_lis = { reg_global, reg_remove };
 
 static void surf_destroy(void);
 static void ls_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
-    (void)d; (void)h;
+    (void)d;
     zwlr_layer_surface_v1_ack_configure(l, serial);
-    bar_w = w; configured = 1; need_draw = 1;
+    bar_w = BAR_VERT ? (int)h : (int)w; configured = 1; need_draw = 1;
 }
-static int surf_closed;
+static int surf_closed, surf_pos;
 static void ls_closed(void *d, struct zwlr_layer_surface_v1 *l) { (void)d; (void)l; surf_closed = 1; }
 static const struct zwlr_layer_surface_v1_listener ls_lis = { ls_configure, ls_closed };
 
@@ -2039,8 +2062,15 @@ static void surf_create(void) {
     surf = wl_compositor_create_surface(comp);
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lshell, surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "waybar");
     zwlr_layer_surface_v1_add_listener(lsurf, &ls_lis, NULL);
-    zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_size(lsurf, 0, BAR_H);
+    static const uint32_t edge[4] = {
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM };
+    zwlr_layer_surface_v1_set_anchor(lsurf, edge[bar_pos & 3]);
+    if (BAR_VERT) { zwlr_layer_surface_v1_set_size(lsurf, BAR_H, 0); wl_surface_set_buffer_transform(surf, VERT_TF); }
+    else zwlr_layer_surface_v1_set_size(lsurf, 0, BAR_H);
+    surf_pos = bar_pos;
     /* with auto-hide the bar only lives on desktops without tiled windows, so it reserves no strip: otherwise the
      * windows of the desktop you leave shrink for it during the switch (2026-12-02) */
     zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H);
@@ -2083,13 +2113,13 @@ static void bar_update_ex(int mv, int now_) {
         if (popwait_until) {   /* still waiting for popups: start its close now, the popups leave with the desktop */
             popwait_until = 0; pop_waited = 0;
             if (bar_appear && bar_appear_ms > 0) {
-                anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
+                appear_vec(); anim_fade = bar_appear == 1;
                 anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms; anim = AN_OUT; anim_t0 = t; }
         }
         tip_hide(); tip_kind = -1;
         if (ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {
             if (anim != AN_OUT) { anim = AN_OUT; anim_dx = anim_dy = 0; anim_fade = 0; anim_ms = ws_ms; anim_t0 = t; }
-            desk_dx = mv * ws_dxf * bar_w; desk_dy = mv * ws_dyf * scr_h; desk_fade = ws_fade; desk_ms = ws_ms; desk_t0 = t; need_draw = 1;
+            desk_dx = mv * ws_dxf * scr_w; desk_dy = mv * ws_dyf * scr_h; desk_fade = ws_fade; desk_ms = ws_ms; desk_t0 = t; need_draw = 1;
             zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);
         } else { anim = AN_NONE; surf_destroy(); }
     }
@@ -2103,7 +2133,7 @@ static void bar_update_ex(int mv, int now_) {
             if (surf && anim != AN_OUT) {
                 tip_hide(); tip_kind = -1;   /* its popups stay with their desktop while it slides, then close */
                 if (ws_dxf || ws_dyf || ws_fade) {   /* away with its desktop: same motion as Hyprland's switch */
-                    anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
+                    anim = AN_OUT; anim_dx = mv * ws_dxf * scr_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
                     anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
                 else { anim = AN_NONE; surf_destroy(); }
             }
@@ -2122,7 +2152,7 @@ static void bar_update_ex(int mv, int now_) {
         if (mv) {   /* leaving its desktop (2026-12-03): the bar's popups stay open there (they leave with it like any window) */
             popwait_until = 0; pop_waited = 0; tip_hide(); tip_kind = -1;
             if (bar_anim == 0 && ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {   /* Window: slides away with its desktop */
-                anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
+                anim = AN_OUT; anim_dx = mv * ws_dxf * scr_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
                 anim_ms = ws_ms; anim_t0 = t; need_draw = 1;
                 zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);
                 return; }
@@ -2134,7 +2164,7 @@ static void bar_update_ex(int mv, int now_) {
         popwait_until = 0; bar_hiding(pop_waited);
         if (!mv && bar_appear && bar_appear_ms > 0) {
             long long el = anim == AN_IN ? t - anim_t0 : anim_ms;   /* closing while still appearing: reverse from there */
-            anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
+            appear_vec(); anim_fade = bar_appear == 1;
             anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms;
             if (pop_waited && bar_pop_half) { anim_ms = bar_appear_ms - pop_used_ms > 0 ? bar_appear_ms - pop_used_ms : 1; el = anim_ms; }   /* popups had the first half */
             if (el > anim_ms) el = anim_ms;
@@ -2147,13 +2177,19 @@ static void bar_update_ex(int mv, int now_) {
     if (bar_anim == 1 && !now_ && ws_ms > 0) { if (!pend_at) pend_at = t + ws_ms; return; }   /* Offset: wait */
     pend_at = 0; surf_create(); anim = AN_NONE; anim_fade = 0;
     if (bar_anim == 0 && mv && ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {   /* Window: in with the new desktop, from the other side */
-        anim = AN_IN; anim_dx = -mv * ws_dxf * bar_w; anim_dy = -mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0; anim_ms = ws_ms; anim_t0 = t; }
+        anim = AN_IN; anim_dx = -mv * ws_dxf * scr_w; anim_dy = -mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0; anim_ms = ws_ms; anim_t0 = t; }
     else if (bar_appear && bar_appear_ms > 0) {   /* fade / slide down */
-        anim = AN_IN; anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
+        anim = AN_IN; appear_vec(); anim_fade = bar_appear == 1;
         anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms; anim_t0 = t; }
     need_draw = 1;
 }
 static void bar_update(void) { bar_update_ex(0, 1); }
+static void appear_vec(void) {
+    anim_dx = anim_dy = 0;
+    if (bar_appear != 2) return;
+    if (bar_pos == 0) anim_dy = -BAR_H; else if (bar_pos == 1) anim_dy = BAR_H;
+    else if (bar_pos == 2) anim_dx = -BAR_H; else anim_dx = BAR_H;
+}
 static void anim_tick(void) {
     long long t = now_ms();
     if (anim == AN_OUT && (t - anim_t0 >= anim_ms || (desk_ms && t - desk_t0 >= desk_ms))) { surf_destroy(); anim = AN_NONE; }
@@ -2262,7 +2298,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
             if (si.ssi_signo == SIGUSR1) {   /* Super+Space: hide what's shown, show what isn't */
                 if (surf && anim != AN_OUT) visible = 0; else { visible = 1; presumed_hide = 0; }
                 bar_update_ex(0, 1); }
-            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load(); tiled_check(); ws_mv = 0; prev_tiled = tiled_here; if (!bar_presumed) presumed_hide = 0; bar_update();
+            else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load();
+                if (surf && surf_pos != bar_pos) { anim = AN_NONE; surf_destroy(); np_dirty = 1; }   /* moved: a new bar on the new edge */ tiled_check(); ws_mv = 0; prev_tiled = tiled_here; if (!bar_presumed) presumed_hide = 0; bar_update();
                 if (lsurf) { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H); wl_surface_commit(surf); } notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);

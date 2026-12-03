@@ -13,13 +13,13 @@ static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1
 
 /* ------------------------------------------------------------------ prefs */
 enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
-       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, P_BARAPPEARCURVE, P_WSANIM, P_WSMS, P_WSCURVE, P_BARPOPHALF, P_POPCLOSEMS, P_POPOPENMS, NP };
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, P_BARAPPEARCURVE, P_WSANIM, P_WSMS, P_WSCURVE, P_BARPOPHALF, P_POPCLOSEMS, P_POPOPENMS, P_BARPOS, NP };
 static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
-    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs", "barAppearCurve", "wsAnim", "wsMs", "wsCurve", "barPopHalf", "popupCloseMs", "popupOpenMs" };
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs", "barAppearCurve", "wsAnim", "wsMs", "wsCurve", "barPopHalf", "popupCloseMs", "popupOpenMs", "barPos" };
 enum { PT_INT, PT_FLOAT, PT_BOOL };
 static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
-    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_INT };
-static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250, 0, 0, 400, 0, 0, 230, 230 };
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_INT, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250, 0, 0, 400, 0, 0, 230, 230, 0 };
 static Str extra;   /* keys we don't know, kept as raw JSON text */
 
 static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -151,7 +151,7 @@ static void apply_pref(int k) {
     case P_CLOCK24: case P_SHOWDATE: case P_SHOWSEC: case P_BATPCT: apply_bar(); break;
     case P_BARFONT: apply_bar_font(); break;
     case P_WSANIM: case P_WSMS: case P_WSCURVE: apply_ws(); break;
-    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: case P_BARPRESUMED: case P_BARAPPEAR: case P_BARAPPEARMS: case P_BARAPPEARCURVE: case P_BARPOPHALF: case P_POPCLOSEMS: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
+    case P_BAROPACITY: case P_BARAUTOHIDE: case P_BARANIM: case P_BARPRESUMED: case P_BARAPPEAR: case P_BARAPPEARMS: case P_BARAPPEARCURVE: case P_BARPOPHALF: case P_POPCLOSEMS: case P_BARPOS: free(RUN(0, 5000, NULL, "pkill", "-SIGUSR2", "-x", "litebar")); break;   /* litebar re-reads prefs.json */
     case P_LOCKMIN: case P_SCREENOFF: apply_idle(); break;
     default: apply_input();
     }
@@ -202,6 +202,7 @@ static Section sec(const char *name, int n, Item *src) { Section s = { name, xma
 #define SEC(name, ...) do { Item _t[] = { __VA_ARGS__ }; S[NS++] = sec(name, sizeof _t / sizeof *_t, _t); } while (0)
 static const double LOCKS[] = { 0, 5, 10, 15, 30, 60 }, OFFS[] = { 0, 5, 10, 11, 15, 30, 60 };
 static char *BANIMS[] = { "Window", "Offset" };
+static char *BPOS[] = { "Top", "Bottom", "Left", "Right" };   /* index = barPos (2026-12-03) */
 static char *BAPPEAR[] = { "None", "Fade", "Slide down" };   /* index = barAppear */
 static char *CURVES[] = { "Eased", "Linear" };   /* index = barAppearCurve / wsCurve */
 static char *WSANIMS[] = { "Slide", "Slide vertical", "Fade", "Slide + fade", "Slide + fade vertical", "None" };   /* index = wsAnim */   /* index = barAnim in prefs.json */
@@ -247,7 +248,8 @@ static void build(void) {
     Item wsa = pref("Switch animation", T_ENUM, P_WSANIM, "How desktops change (Super+1, 2, 3...). The menu bar moves the same way."); wsa.opts = WSANIMS; wsa.nopts = 6;
     Item wsc = pref("Switch curve", T_ENUM, P_WSCURVE, "Eased: starts fast and settles. Linear: the same speed the whole way."); wsc.opts = CURVES; wsc.nopts = 2;
     SEC("Desktops", wsa, range(pref("Switch duration (ms)", T_INT, P_WSMS, "How long switching desktops takes."), 100, 1500, 50), wsc);
-    SEC("Menu Bar", pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
+    Item bpos = pref("Position", T_ENUM, P_BARPOS, "Which edge of the screen the menu bar is on. Left and right turn it on its side (text reads downwards). Popups open next to it."); bpos.opts = BPOS; bpos.nopts = 4;
+    SEC("Menu Bar", bpos, pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
         range(pref("Opacity (%)", T_INT, P_BAROPACITY, "How solid the menu bar background is. 0 = fully transparent (text and icons stay solid), 100 = solid."), 0, 100, 10),

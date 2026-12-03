@@ -51,12 +51,20 @@ static void mons_cb(void *ctx, char path[][128], int d, const char *v, int s) {
     else if (!strcmp(path[1], "focused")) m->focused = !strcmp(v, "true");
 }
 /* tallest waybar layer (from j/layers: each layer object lists "h" before "namespace") */
-static int bar_height(void) {
-    char *j = hypr("j/layers"); int best = 0, lasth = 0;
+/* which edge the bar is on (2026-12-03): "barPos" in ~/.config/lite/prefs.json, 0 top, 1 bottom, 2 left, 3 right */
+static int bar_pos(void) {
+    char p[1100]; snapf(p, sizeof p, "%s/.config/lite/prefs.json", getenv("HOME") ? getenv("HOME") : "");
+    char *t = slurp(p), *o; int v = 0;
+    if (t && (o = strstr(t, "\"barPos\":"))) { v = atoi(o + 9); if (v < 0 || v > 3) v = 0; }
+    free(t); return v;
+}
+static int bar_height(void) {   /* the bar's thickness (0 while it's hidden) */
+    char *j = hypr("j/layers"); int best = 0, lastw = 0, lasth = 0;
     for (char *p = j; *p; p++) {
         if (*p != '"') continue;
-        if (starts(p, "\"h\":")) lasth = atoi(p + 4);
-        else if (starts(p, "\"namespace\": \"waybar\"") && lasth > best) best = lasth;
+        if (starts(p, "\"w\":")) lastw = atoi(p + 4);
+        else if (starts(p, "\"h\":")) lasth = atoi(p + 4);
+        else if (starts(p, "\"namespace\": \"waybar\"")) { int th = lastw < lasth ? lastw : lasth; if (th > best) best = th; }
     }
     free(j);
     return best;
@@ -143,7 +151,15 @@ static int slide_up(const char *addr) {   /* returns 1 if the window was found a
         if (p && (at = strstr(p, "\"at\":")) && (sz = strstr(p, "\"size\":"))) {
             sscanf(at + 5, " [ %d , %d", &x, &y); sscanf(sz + 7, " [ %d , %d", &w, &h);
             free(j);
-            hyprf("dispatch hl.dsp.window.move({ x = %d, y = %d, window = \"address:%s\" })", x, -h - 2, addr);
+            int pos = bar_pos(), nx = x, ny = -h - 2;   /* back behind the bar, whichever edge it's on (2026-12-03) */
+            if (pos) {
+                char *mj = hypr("j/monitors"); int mw = 1920, mh = 1080; char *q;
+                if ((q = strstr(mj, "\"width\":"))) mw = atoi(q + 8);
+                if ((q = strstr(mj, "\"height\":"))) mh = atoi(q + 9);
+                free(mj);
+                if (pos == 1) ny = mh + 2; else if (pos == 2) { nx = -w - 2; ny = y; } else { nx = mw + 2; ny = y; }
+            }
+            hyprf("dispatch hl.dsp.window.move({ x = %d, y = %d, window = \"address:%s\" })", nx, ny, addr);
             return 1;
         }
         free(j); return 0;
@@ -194,12 +210,22 @@ static int cmd_popup(int argc, char **argv) {
     char *mj = hypr("j/monitors"); json_walk(mj, mons_cb, &ms); free(mj);
     Mon m = { 0, 0, 1920, 1080, 1, 1 };
     for (int i = 0; i < ms.n; i++) if (ms.m[i].focused) { m = ms.m[i]; break; }
-    int bar = bar_height(), x, y;
-    const char *gap = getenv("POPUP_GAP");
-    if (cx >= 0 && cy <= m.y + bar) { x = cx - pw / 2; y = m.y + bar + (gap ? atoi(gap) : 0); }   /* under the click, flush with the bar */
-    else { x = m.x + (m.w - pw) / 2; y = m.y + (m.h - ph) / 2; }                                 /* from the keyboard: centred */
+    int bar = bar_height(), x, y, pos = bar_pos(), g = 0;
+    const char *gap = getenv("POPUP_GAP"); if (gap) g = atoi(gap);
+    /* next to the click, flush with the bar on whichever edge it is (2026-12-03); from the keyboard: centred */
+    if (cx >= 0 && pos == 0 && cy <= m.y + bar) { x = cx - pw / 2; y = m.y + bar + g; }
+    else if (cx >= 0 && pos == 1 && bar && cy >= m.y + m.h - bar) { x = cx - pw / 2; y = m.y + m.h - bar - ph - g; }
+    else if (cx >= 0 && pos == 2 && bar && cx <= m.x + bar) { x = m.x + bar + g; y = cy - ph / 2; }
+    else if (cx >= 0 && pos == 3 && bar && cx >= m.x + m.w - bar) { x = m.x + m.w - bar - pw - g; y = cy - ph / 2; }
+    else { x = m.x + (m.w - pw) / 2; y = m.y + (m.h - ph) / 2; }
     if (x < m.x) x = m.x;
     if (x + pw > m.x + m.w) x = m.x + m.w - pw;
+    if (y < m.y) y = m.y;
+    if (y + ph > m.y + m.h) y = m.y + m.h - ph;
+    /* slide in from the bar's side (the rule in hyprland.lua says "slide top"; Run keeps its pop-in) */
+    static const char *const dir[4] = { "top", "bottom", "left", "right" };
+    hyprf("eval hl.window_rule({ name = \"lite-popup\", match = { class = \"^ds-popup$\" }, float = true, animation = \"slide %s\" })", dir[pos]);
+    free(hypr("eval hl.window_rule({ name = \"run-popup\", match = { class = \"^ds-popup$\", title = \"^ds:run-tui$\" }, animation = \"popin 85%\" })"));
     hyprf("eval hl.window_rule({ name = \"ds-popup-pos\", match = { class = \"^ds-popup$\" }, float = true, move = \"%d %d\" })", x, y);
     /* watcher: closes the popup when you click another window */
     pid_t pid = fork();
