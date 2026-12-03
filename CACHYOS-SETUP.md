@@ -29,7 +29,7 @@ The setup had Xwayland disabled to save RAM. Undo that:
 - `local/bin/hyprland-session` forces everything to Wayland. Keep the Electron/Qt/Firefox hints, but **remove `SDL_VIDEODRIVER=wayland`** (breaks lots of games) and change `GDK_BACKEND=wayland` to `GDK_BACKEND=wayland,x11`. Remove them from the `import-environment` line too.
 - Packages: `xorg-xwayland`, `steam` (multilib is enabled on CachyOS by default; check `/etc/pacman.conf`), and the 32-bit Vulkan driver for the GPU: check with `lspci | grep -i vga`, then `lib32-vulkan-radeon` (AMD), `lib32-nvidia-utils` (NVIDIA; CachyOS's `chwd` normally set up the driver already) or `lib32-vulkan-intel` (Intel).
 - Test: log in again, `echo $DISPLAY` shows `:0` or similar, `steam` opens.
-- README.md says "x11 is disabled": update that line.
+- README.md is the user's own text ("x11 is disabled"): don't rewrite it, just mention it to them.
 
 ### 3. No Proton VPN
 - Don't copy `local/bin/vpn-autoconnect`, `local/share/applications/proton-vpn-tui.desktop`.
