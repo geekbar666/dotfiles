@@ -51,11 +51,11 @@ static void mons_cb(void *ctx, char path[][128], int d, const char *v, int s) {
     else if (!strcmp(path[1], "focused")) m->focused = !strcmp(v, "true");
 }
 /* tallest waybar layer (from j/layers: each layer object lists "h" before "namespace") */
-/* which edge the bar is on (2026-12-03): "barPos" in ~/.config/lite/prefs.json, 0 top, 1 bottom, 2 left, 3 right */
+/* which edge the bar is on (2026-12-03): "barPos" in ~/.config/lite/prefs.json, 0 top, 1 bottom */
 static int bar_pos(void) {
     char p[1100]; snapf(p, sizeof p, "%s/.config/lite/prefs.json", getenv("HOME") ? getenv("HOME") : "");
     char *t = slurp(p), *o; int v = 0;
-    if (t && (o = strstr(t, "\"barPos\":"))) { v = atoi(o + 9); if (v < 0 || v > 3) v = 0; }
+    if (t && (o = strstr(t, "\"barPos\":"))) { v = atoi(o + 9); v = v == 1; }
     free(t); return v;
 }
 static int bar_height(void) {   /* the bar's thickness (0 while it's hidden) */
@@ -157,7 +157,7 @@ static int slide_up(const char *addr) {   /* returns 1 if the window was found a
                 if ((q = strstr(mj, "\"width\":"))) mw = atoi(q + 8);
                 if ((q = strstr(mj, "\"height\":"))) mh = atoi(q + 9);
                 free(mj);
-                if (pos == 1) ny = mh + 2; else if (pos == 2) { nx = -w - 2; ny = y; } else { nx = mw + 2; ny = y; }
+                (void)mw; (void)w; ny = mh + 2;
             }
             hyprf("dispatch hl.dsp.window.move({ x = %d, y = %d, window = \"address:%s\" })", nx, ny, addr);
             return 1;
@@ -215,15 +215,13 @@ static int cmd_popup(int argc, char **argv) {
     /* next to the click, flush with the bar on whichever edge it is (2026-12-03); from the keyboard: centred */
     if (cx >= 0 && pos == 0 && cy <= m.y + bar) { x = cx - pw / 2; y = m.y + bar + g; }
     else if (cx >= 0 && pos == 1 && bar && cy >= m.y + m.h - bar) { x = cx - pw / 2; y = m.y + m.h - bar - ph - g; }
-    else if (cx >= 0 && pos == 2 && bar && cx <= m.x + bar) { x = m.x + bar + g; y = cy - ph / 2; }
-    else if (cx >= 0 && pos == 3 && bar && cx >= m.x + m.w - bar) { x = m.x + m.w - bar - pw - g; y = cy - ph / 2; }
     else { x = m.x + (m.w - pw) / 2; y = m.y + (m.h - ph) / 2; }
     if (x < m.x) x = m.x;
     if (x + pw > m.x + m.w) x = m.x + m.w - pw;
     if (y < m.y) y = m.y;
     if (y + ph > m.y + m.h) y = m.y + m.h - ph;
     /* slide in from the bar's side (the rule in hyprland.lua says "slide top"; Run keeps its pop-in) */
-    static const char *const dir[4] = { "top", "bottom", "left", "right" };
+    static const char *const dir[2] = { "top", "bottom" };
     hyprf("eval hl.window_rule({ name = \"lite-popup\", match = { class = \"^ds-popup$\" }, float = true, animation = \"slide %s\" })", dir[pos]);
     free(hypr("eval hl.window_rule({ name = \"run-popup\", match = { class = \"^ds-popup$\", title = \"^ds:run-tui$\" }, animation = \"popin 85%\" })"));
     hyprf("eval hl.window_rule({ name = \"ds-popup-pos\", match = { class = \"^ds-popup$\" }, float = true, move = \"%d %d\" })", x, y);

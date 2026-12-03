@@ -168,14 +168,9 @@ static struct wp_cursor_shape_device_v1 *cshape;
 static struct wl_surface *surf;
 static struct zwlr_layer_surface_v1 *lsurf;
 static int bar_w, configured, visible = 1, need_draw = 1;
-/* bar position (2026-12-03): "barPos" in prefs.json, 0 top, 1 bottom, 2 left, 3 right (System Preferences › Menu Bar ›
- * Position). Animation offsets (anim_dx/dy, desk_dx/dy) are in screen directions. */
+/* bar position (2026-12-03): "barPos" in prefs.json, 0 top, 1 bottom (System Preferences › Menu Bar › Position).
+ * Left/right were tried and removed the same day (text didn't read well on a side bar). */
 static int bar_pos;
-#define BAR_VERT (bar_pos >= 2)
-/* on the left/right the bar is a column of upright letters, one under another (see draw_vert). bar_w is then the
- * screen height (the bar's length); areas, hover and clicks run along y. BAR_TH = thickness on whichever edge. */
-static int vbar_w = BAR_H;
-#define BAR_TH (BAR_VERT ? vbar_w : BAR_H)
 #define BAR_LOGO "\uf306"   /* the logo glyph (top bar and side bar) */
 static struct fcft_font *font;
 
@@ -343,17 +338,15 @@ static void bat_text(char *out, size_t n) {
     snprintf(out, n, "%s%s%s", ic[i], chg ? " " : "", pct);
 }
 
-static void draw_vert(pixman_image_t *img, int bw, int bh);
 static void draw(void) {
     if (!configured || !surf || !bar_w) return;
-    int bw = BAR_VERT ? vbar_w : bar_w, bh = BAR_VERT ? bar_w : BAR_H;
+    int bw = bar_w, bh = BAR_H;
     Buf *b = get_buf(bw, bh);
     if (!b) { need_draw = 1; return; }   /* both busy: try again on release */
     need_draw = 0;
     pixman_image_t *img = b->img;
     fill_a(img, 0, 0, bw, bh, th_bg, bar_alpha);
     nareas = 0;
-    if (BAR_VERT) { draw_vert(img, bw, bh); goto moved; }
 
     /* left */
     int x = 0, w;
@@ -409,7 +402,6 @@ static void draw(void) {
         x -= 9;
     }
 
-moved:
     if ((anim && anim_ms > 0) || desk_ms > 0) {   /* move / fade the finished picture; the uncovered part is see-through */
         double off = 0, dp = 0;
         if (anim && anim_ms > 0) {
@@ -445,86 +437,6 @@ moved:
     wl_surface_damage_buffer(surf, 0, 0, bw, bh);
     wl_surface_commit(surf);
     b->busy = 1;
-}
-
-/* ---------------------------------------------------------------- the bar as a column (left/right, 2026-12-03) */
-/* user: "make it upright… so it goes 1 letter at a time, not a word": as thick as the top bar (BAR_H), every label
- * runs down one upright letter per cell, each letter centred; icons take one cell. A space is a third of a cell. If
- * everything doesn't fit the screen height: the clock drops its date (time only), then the app name goes. */
-static int vbar_width(void) { return BAR_H; }
-#define VPAD 6   /* space above and below each item */
-static int vcell(void) { return font->ascent + font->descent + 1; }
-static int vlen(const char *s) {   /* height of s written downwards */
-    int h = 0;
-    for (const char *p = s; *p; ) { uint32_t c = utf8_next(&p); h += c == ' ' ? vcell() / 3 : vcell(); }
-    return h;
-}
-static void vdraw(pixman_image_t *img, int bw, int y, const char *s, uint32_t rgb) {   /* s downwards from y */
-    char one[8];
-    for (const char *p = s; *p; ) {
-        const char *q = p; uint32_t c = utf8_next(&p);
-        if (c == ' ') { y += vcell() / 3; continue; }
-        size_t n = p - q; if (n >= sizeof one) n = sizeof one - 1; memcpy(one, q, n); one[n] = 0;
-        text_at(img, (bw - text_w(one)) / 2, y + font->ascent, one, rgb);
-        y += vcell();
-    }
-}
-/* one item at y (or ending at y when up = 1): area + hover + letters; returns the next free y */
-static int vitem(pixman_image_t *img, int bw, int y, int up, const char *s, int kind, int idx, uint32_t rgb, uint32_t hl) {
-    int h = VPAD + vlen(s) + VPAD, y0 = up ? y - h : y;
-    add_area(y0, y0 + h, kind, idx);
-    int hv = hoverable(kind) && hover == nareas - 1;
-    if (hv || hl) fill(img, 0, y0, bw, h, hl ? hl : C_FG);
-    vdraw(img, bw, y0 + VPAD, s, hv || hl ? th_bg : rgb);
-    return up ? y0 : y0 + h;
-}
-static void appname_short(char *o, size_t n) {   /* at most 8 letters, then … */
-    int k = 0; const char *p = appname;
-    while (*p && k < 8) { utf8_next(&p); k++; }
-    snprintf(o, n, "%.*s%s", (int)(p - appname), appname, *p ? "…" : "");
-}
-static void clock_time_only(char *o, size_t n) {   /* the clock from its first word with a ':' */
-    char t[128]; snprintf(t, sizeof t, "%s", clock_text);
-    char *c = strchr(t, ':'); char *st = c; while (st && st > t && st[-1] != ' ') st--;
-    snprintf(o, n, "%s", st ? st : t);
-}
-static void draw_vert(pixman_image_t *img, int bw, int bh) {
-    char app[64] = "", clk[128]; appname_short(app, sizeof app); snprintf(clk, sizeof clk, "%s", clock_text);
-    /* how much room things take, to decide what to drop */
-    int top = VPAD * 2 + vlen(BAR_LOGO);
-    for (int i = 0; i < 5; i++) top += VPAD * 2 + vlen(M_LABEL[i]);
-    int bot = VPAD * 2 + vlen(clk) + 6 * (VPAD * 2 + vcell());
-    for (int i = 0; i < nitems; i++) if (!items[i]->passive) bot += BAR_H;
-    int apph = *app ? VPAD * 2 + vlen(app) : 0;
-    if (top + apph + bot > bh) { char t[128]; clock_time_only(t, sizeof t); bot -= vlen(clk) - vlen(t); snprintf(clk, sizeof clk, "%s", t); }
-    if (top + apph + bot > bh) app[0] = 0;
-    /* top: logo, app name, menus */
-    int y = 0;
-    y = vitem(img, bw, y, 0, BAR_LOGO, A_LOGO, 0, C_FG, 0);
-    if (*app) y = vitem(img, bw, y, 0, app, A_APP, 0, C_FG, 0);
-    for (int i = 0; i < 5; i++) y = vitem(img, bw, y, 0, M_LABEL[i], A_FILE + i, 0, C_FG, 0);
-    /* bottom, from the end upwards: clock, bell, battery, volume, Bluetooth, network, tray */
-    int e = bh;
-    e = vitem(img, bw, e, 1, clk, A_CLOCK, 0, C_FG, 0);
-    e = vitem(img, bw, e, 1, notif_dnd ? "\U000f009b" : notif_unread ? "\U000f009a" : "\U000f009c", A_BELL, 0, C_FG, 0);
-    if (bat_cap >= 0) {
-        char bt_[32]; bat_text(bt_, sizeof bt_);
-        int low = strcmp(bat_status, "Charging") && bat_cap <= 20;
-        e = vitem(img, bw, e, 1, bt_, A_BAT, 0, C_FG, low ? (uint32_t)(bat_cap <= 10 ? th_bright : C_FG) : 0u);
-    }
-    if (vol >= 0) e = vitem(img, bw, e, 1, vol_icon(), A_VOL, 0, muted ? C_GREY : C_FG, 0);
-    e = vitem(img, bw, e, 1, bt_icon(), A_BT, 0, bt >= BT_OFF ? C_GREY : C_FG, 0);
-    e = vitem(img, bw, e, 1, net_icon(), A_NET, 0, net >= NET_DOWN ? C_GREY : C_FG, 0);
-    for (int i = nitems - 1; i >= 0; i--) {   /* tray icons, one cell each */
-        Item *it = items[i];
-        if (it->passive) continue;
-        if (e - BAR_H < y) break;
-        e -= BAR_H; add_area(e, e + BAR_H, A_TRAY, i);
-        int xi = (bw - TRAY_ICON) / 2, yi = e + (BAR_H - TRAY_ICON) / 2;
-        if (it->attention) fill(img, xi - 2, yi - 2, TRAY_ICON + 4, TRAY_ICON + 4, C_FG);
-        if (it->icon) pixman_image_composite32(PIXMAN_OP_OVER, it->icon, NULL, img, 0, 0, 0, 0, xi, yi, TRAY_ICON, TRAY_ICON);
-        else vdraw(img, bw, e + (BAR_H - vcell()) / 2, it->letter, it->attention ? th_bg : C_FG);
-    }
 }
 
 /* ---------------------------------------------------------------- tray icons */
@@ -873,7 +785,7 @@ static void settings_load(void) {
         if (o) { int pc = atoi(o + 13); pc = pc < 0 ? 0 : pc > 100 ? 100 : pc; bar_alpha = pc * 255 / 100; }
         if ((o = strstr(t, "\"barAutoHide\":"))) { o += 14; while (*o == ' ') o++; bar_autohide = !strncmp(o, "true", 4); }
         bar_anim = 0; bar_presumed = 0; bar_pos = 0;
-        if ((o = strstr(t, "\"barPos\":"))) { int v = atoi(o + 9); bar_pos = v < 0 || v > 3 ? 0 : v; }
+        if ((o = strstr(t, "\"barPos\":"))) { int v = atoi(o + 9); bar_pos = v == 1; }
         if ((o = strstr(t, "\"barAnim\":"))) bar_anim = atoi(o + 10) == 1;
         if ((o = strstr(t, "\"barPresumedOff\":"))) { o += 17; while (*o == ' ') o++; bar_presumed = !strncmp(o, "true", 4); }
         bar_appear = 2; bar_appear_ms = 250;
@@ -1603,7 +1515,7 @@ static void np_update(void) {   /* (re)create / resize / drop the surface after 
         np_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, np_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "notifications");
         zwlr_layer_surface_v1_add_listener(np_ls, &np_lis, NULL);
         zwlr_layer_surface_v1_set_anchor(np_ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_margin(np_ls, 10 + (bar_autohide && surf && bar_pos == 0 ? BAR_H : 0), 10 + (bar_autohide && surf && bar_pos == 3 ? BAR_TH : 0), 0, 0);   /* auto-hide: the bar reserves no strip */   /* below the bar (its exclusive zone), like mako's margin=10 */
+        zwlr_layer_surface_v1_set_margin(np_ls, 10 + (bar_autohide && surf && bar_pos == 0 ? BAR_H : 0), 10, 0, 0);   /* auto-hide: the bar reserves no strip */   /* below the bar (its exclusive zone), like mako's margin=10 */
         np_configured = 0; np_busy = 0; np_w = np_h = 0;
     }
     int h = np_total_h();
@@ -1978,9 +1890,7 @@ static void tip_render(pixman_image_t *img, Row *rows, int n, int w, int h) {
 /* the hover panel sits against the bar on the screen side: anchored to the bar's edge, `pos` along it (2026-12-03) */
 static void tip_margin(int pos) {
     if (bar_pos == 0) zwlr_layer_surface_v1_set_margin(tip_ls, BAR_H, 0, 0, pos);
-    else if (bar_pos == 1) zwlr_layer_surface_v1_set_margin(tip_ls, 0, 0, BAR_H, pos);
-    else if (bar_pos == 2) zwlr_layer_surface_v1_set_margin(tip_ls, pos, 0, 0, BAR_TH);
-    else zwlr_layer_surface_v1_set_margin(tip_ls, pos, BAR_TH, 0, 0);
+    else zwlr_layer_surface_v1_set_margin(tip_ls, 0, 0, BAR_H, pos);
 }
 static void tip_draw(void) {
     if (!tip_surf || !tip_configured || tip_busy) { tip_dirty = 1; return; }
@@ -1989,9 +1899,8 @@ static void tip_draw(void) {
     int n = tip_rows(rows);
     if (!n) { tip_hide(); return; }
     int w, h; tip_layout(rows, n, &w, &h);
-    int along = BAR_VERT ? h : w;   /* the panel's size along the bar */
-    int left = (tip_x0 + tip_x1) / 2 - along / 2;
-    if (left + along > bar_w) left = bar_w - along;
+    int left = (tip_x0 + tip_x1) / 2 - w / 2;
+    if (left + w > bar_w) left = bar_w - w;
     if (left < 0) left = 0;
     if (w != tip_w || h != tip_h) {   /* new size: ask for it, draw after the compositor's configure */
         zwlr_layer_surface_v1_set_size(tip_ls, w, h);
@@ -2033,9 +1942,7 @@ static void tip_show(void) {
     wl_surface_set_input_region(tip_surf, none); wl_region_destroy(none);
     tip_ls = zwlr_layer_shell_v1_get_layer_surface(lshell, tip_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "litebar-tip");
     zwlr_layer_surface_v1_add_listener(tip_ls, &tip_lis, NULL);
-    zwlr_layer_surface_v1_set_anchor(tip_ls, bar_pos == 1 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT :
-                                     bar_pos == 3 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT :
-                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_anchor(tip_ls, (bar_pos == 1 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM : ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
     zwlr_layer_surface_v1_set_exclusive_zone(tip_ls, -1);
     zwlr_layer_surface_v1_set_size(tip_ls, 1, 1);
     tip_w = tip_h = 1; tip_configured = 0; tip_busy = 0; tip_refresh = now_ms() + 2000;
@@ -2075,7 +1982,7 @@ static void p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_su
     ptr_on_desk = 0;
     if (s && s == np_surf) { ptr_on_np = 1; np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
     ptr_on_np = 0;
-    ptr_in = 1; ptr_x = wl_fixed_to_int(BAR_VERT ? y : x);
+    ptr_in = 1; ptr_x = wl_fixed_to_int(x);
     update_hover();
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
@@ -2088,7 +1995,7 @@ static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl
     (void)d; (void)p; (void)t;
     if (ptr_on_desk) return;
     if (ptr_on_np) { np_pointer(1, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
-    ptr_x = wl_fixed_to_int(BAR_VERT ? y : x); update_hover();
+    ptr_x = wl_fixed_to_int(x); update_hover();
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
     (void)d; (void)p; (void)serial; (void)t;
@@ -2137,9 +2044,9 @@ static void surf_destroy(void);
 static void ls_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {
     (void)d;
     zwlr_layer_surface_v1_ack_configure(l, serial);
-    bar_w = BAR_VERT ? (int)h : (int)w; configured = 1; need_draw = 1;
+    (void)h; bar_w = w; configured = 1; need_draw = 1;
 }
-static int surf_closed, surf_pos, surf_th;
+static int surf_closed, surf_pos;
 static void ls_closed(void *d, struct zwlr_layer_surface_v1 *l) { (void)d; (void)l; surf_closed = 1; }
 static const struct zwlr_layer_surface_v1_listener ls_lis = { ls_configure, ls_closed };
 
@@ -2147,18 +2054,13 @@ static void surf_create(void) {
     surf = wl_compositor_create_surface(comp);
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lshell, surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "waybar");
     zwlr_layer_surface_v1_add_listener(lsurf, &ls_lis, NULL);
-    static const uint32_t edge[4] = {
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM };
-    zwlr_layer_surface_v1_set_anchor(lsurf, edge[bar_pos & 3]);
-    if (BAR_VERT) { vbar_w = vbar_width(); zwlr_layer_surface_v1_set_size(lsurf, vbar_w, 0); }
-    else zwlr_layer_surface_v1_set_size(lsurf, 0, BAR_H);
-    surf_pos = bar_pos; surf_th = BAR_TH;
+    zwlr_layer_surface_v1_set_anchor(lsurf, (bar_pos == 1 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM : ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) |
+                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_size(lsurf, 0, BAR_H);
+    surf_pos = bar_pos;
     /* with auto-hide the bar only lives on desktops without tiled windows, so it reserves no strip: otherwise the
      * windows of the desktop you leave shrink for it during the switch (2026-12-02) */
-    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_TH);
+    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H);
     wl_surface_commit(surf);
     configured = 0;
 }
@@ -2272,8 +2174,7 @@ static void bar_update(void) { bar_update_ex(0, 1); }
 static void appear_vec(void) {
     anim_dx = anim_dy = 0;
     if (bar_appear != 2) return;
-    if (bar_pos == 0) anim_dy = -BAR_H; else if (bar_pos == 1) anim_dy = BAR_H;
-    else if (bar_pos == 2) anim_dx = -BAR_TH; else anim_dx = BAR_TH;
+    anim_dy = bar_pos == 1 ? BAR_H : -BAR_H;
 }
 static void anim_tick(void) {
     long long t = now_ms();
@@ -2384,9 +2285,8 @@ static int poll_cb(struct pollfd *ufds, unsigned long nfds, int timeout, void *u
                 if (surf && anim != AN_OUT) visible = 0; else { visible = 1; presumed_hide = 0; }
                 bar_update_ex(0, 1); }
             else if (si.ssi_signo == SIGUSR2) { theme_load(); settings_load(); anim_load();
-                if (BAR_VERT) vbar_w = vbar_width();   /* font size may have changed */
-                if (surf && (surf_pos != bar_pos || surf_th != BAR_TH)) { anim = AN_NONE; surf_destroy(); np_dirty = 1; }   /* moved: a new bar on the new edge */ tiled_check(); ws_mv = 0; prev_tiled = tiled_here; if (!bar_presumed) presumed_hide = 0; bar_update();
-                if (lsurf) { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_TH); wl_surface_commit(surf); } notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
+                if (surf && surf_pos != bar_pos) { anim = AN_NONE; surf_destroy(); np_dirty = 1; }   /* moved: a new bar on the new edge */ tiled_check(); ws_mv = 0; prev_tiled = tiled_here; if (!bar_presumed) presumed_hide = 0; bar_update();
+                if (lsurf) { zwlr_layer_surface_v1_set_exclusive_zone(lsurf, bar_autohide ? 0 : BAR_H); wl_surface_commit(surf); } notif_load(); dnd_load(); need_draw = 1; np_dirty = 1; tip_dirty = 1; }
             else if ((int)si.ssi_signo == SIGRTMIN + 1) np_close_all(2);
             else exit(0);
         }
