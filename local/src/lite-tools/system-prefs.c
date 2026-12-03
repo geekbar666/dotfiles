@@ -248,7 +248,7 @@ static void build(void) {
     Item wsa = pref("Switch animation", T_ENUM, P_WSANIM, "How desktops change (Super+1, 2, 3...). The menu bar moves the same way."); wsa.opts = WSANIMS; wsa.nopts = 6;
     Item wsc = pref("Switch curve", T_ENUM, P_WSCURVE, "Eased: starts fast and settles. Linear: the same speed the whole way."); wsc.opts = CURVES; wsc.nopts = 2;
     SEC("Desktops", wsa, range(pref("Switch duration (ms)", T_INT, P_WSMS, "How long switching desktops takes."), 100, 1500, 50), wsc);
-    Item bpos = pref("Position", T_ENUM, P_BARPOS, "Which edge of the screen the menu bar is on. Left and right turn it on its side (text reads downwards). Popups open next to it."); bpos.opts = BPOS; bpos.nopts = 4;
+    Item bpos = pref("Position", T_ENUM, P_BARPOS, "Which edge of the screen the menu bar is on. On the left or right the letters run down one under another, upright. Popups open next to it."); bpos.opts = BPOS; bpos.nopts = 4;
     SEC("Menu Bar", bpos, pref("24-hour clock", T_BOOL, P_CLOCK24, "14:00 instead of 2:00 PM."), pref("Show date", T_BOOL, P_SHOWDATE, "Date next to the clock."),
         pref("Show seconds", T_BOOL, P_SHOWSEC, "Seconds in the clock."),
         range(pref("Font size (px)", T_INT, P_BARFONT, "Text size in the menu bar. 15 matches the terminal."), 11, 20, 1),
