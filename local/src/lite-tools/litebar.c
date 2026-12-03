@@ -79,6 +79,9 @@ static int anim;
 /* where the picture is at the "fully away" end (pixels, signed), whether it fades, and the curve (0 Hyprland's bezier,
  * 1 linear, 2 smooth ease-in-out) */
 static double anim_dx, anim_dy; static int anim_curve;
+/* desktop switch while the bar is closing (2026-12-03): the close keeps playing and the bar also moves away with its
+ * old desktop (Hyprland's workspaces motion), on top of it. desk_ms > 0 = active */
+static double desk_dx, desk_dy; static int desk_fade, desk_ms; static long long desk_t0;
 static long long anim_t0, pend_at; static int anim_ms;
 static int ws_ms = 800; static double bz[4] = { 0, .75, .15, 1 };
 /* Hyprland's workspaces style as motion: fraction of the screen width / height it moves, and whether it fades */
@@ -392,11 +395,15 @@ static void draw(void) {
         x -= 9;
     }
 
-    if (anim && anim_ms > 0) {   /* move / fade the finished picture; the uncovered part is see-through */
-        double p = (now_ms() - anim_t0) / (double)anim_ms; p = p < 0 ? 0 : p > 1 ? 1 : p;
-        double e = anim_curve == 1 ? p : anim_curve == 2 ? p * p * (3 - 2 * p) : ease(p), off = anim == AN_IN ? 1 - e : e;
+    if ((anim && anim_ms > 0) || desk_ms > 0) {   /* move / fade the finished picture; the uncovered part is see-through */
+        double off = 0, dp = 0;
+        if (anim && anim_ms > 0) {
+            double p = (now_ms() - anim_t0) / (double)anim_ms; p = p < 0 ? 0 : p > 1 ? 1 : p;
+            double e = anim_curve == 1 ? p : anim_curve == 2 ? p * p * (3 - 2 * p) : ease(p); off = anim == AN_IN ? 1 - e : e;
+        }
+        if (desk_ms > 0) { double p = (now_ms() - desk_t0) / (double)desk_ms; p = p < 0 ? 0 : p > 1 ? 1 : p; dp = ease(p); }
         uint32_t *px = (uint32_t *)b->data;
-        double fy = off * anim_dy, fx = off * anim_dx; int dy = (int)(fy < 0 ? fy - .5 : fy + .5), dx = (int)(fx < 0 ? fx - .5 : fx + .5);
+        double fy = off * anim_dy + dp * desk_dy, fx = off * anim_dx + dp * desk_dx; int dy = (int)(fy < 0 ? fy - .5 : fy + .5), dx = (int)(fx < 0 ? fx - .5 : fx + .5);
         if (dy > BAR_H) dy = BAR_H;
         if (dy < -BAR_H) dy = -BAR_H;
         if (dx > bar_w) dx = bar_w;
@@ -409,8 +416,9 @@ static void draw(void) {
             if (dx > 0) { memmove(r + dx, r, (size_t)(bar_w - dx) * 4); memset(r, 0, (size_t)dx * 4); }
             else { memmove(r, r - dx, (size_t)(bar_w + dx) * 4); memset(r + bar_w + dx, 0, (size_t)(-dx) * 4); }
         }
-        if (anim_fade) {   /* premultiplied ARGB: scale every channel */
-            unsigned f = (unsigned)((1 - off) * 256 + .5); if (f > 256) f = 256;
+        if (anim_fade || (desk_ms > 0 && desk_fade)) {   /* premultiplied ARGB: scale every channel */
+            double keep = (anim_fade ? 1 - off : 1) * (desk_ms > 0 && desk_fade ? 1 - dp : 1);
+            unsigned f = (unsigned)(keep * 256 + .5); if (f > 256) f = 256;
             for (size_t i = 0, n = (size_t)bar_w * BAR_H; i < n; i++) {
                 uint32_t c = px[i];
                 px[i] = (((c >> 24) * f >> 8) << 24) | ((((c >> 16) & 255) * f >> 8) << 16) | ((((c >> 8) & 255) * f >> 8) << 8) | ((c & 255) * f >> 8);
@@ -2042,7 +2050,7 @@ static void surf_create(void) {
 static void surf_destroy(void) {
     if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
     if (surf) wl_surface_destroy(surf);
-    lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1; tip_hide(); tip_kind = -1;
+    lsurf = NULL; surf = NULL; configured = 0; ptr_in = 0; hover = -1; tip_hide(); tip_kind = -1; desk_ms = 0;
 }
 
 /* show the bar unless hidden by hand or (auto-hide) a tiled window is here. mv != 0: caused by a desktop switch
@@ -2067,6 +2075,22 @@ static int popups_exist(void) { char *c = hypr_ask("j/clients"); int r = c && st
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
     if (getenv("LITEBAR_DEBUG")) fprintf(stderr, "%lld update mv=%d now=%d vis=%d tiled=%d presumed_hide=%d surf=%d anim=%d pend=%d\n", t % 100000, mv, now_, visible, tiled_here, presumed_hide, surf != NULL, anim, pend_at != 0);
+    if (mv && surf && (anim == AN_OUT || popwait_until) && !desk_ms) {
+        /* switching desktops while the bar is closing (or waiting for its popups): it stays with the desktop it was on.
+         * The close carries on, and the bar moves away with that desktop like one of its windows (2026-12-03). */
+        if (popwait_until) {   /* still waiting for popups: start its close now, the popups leave with the desktop */
+            popwait_until = 0; pop_waited = 0;
+            if (bar_appear && bar_appear_ms > 0) {
+                anim_dx = 0; anim_dy = bar_appear == 2 ? -BAR_H : 0; anim_fade = bar_appear == 1;
+                anim_curve = bar_appear_lin ? 1 : bar_appear == 1 ? 2 : 0; anim_ms = bar_appear_ms; anim = AN_OUT; anim_t0 = t; }
+        }
+        tip_hide(); tip_kind = -1;
+        if (ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {
+            if (anim != AN_OUT) { anim = AN_OUT; anim_dx = anim_dy = 0; anim_fade = 0; anim_ms = ws_ms; anim_t0 = t; }
+            desk_dx = mv * ws_dxf * bar_w; desk_dy = mv * ws_dyf * scr_h; desk_fade = ws_fade; desk_ms = ws_ms; desk_t0 = t; need_draw = 1;
+            zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);
+        } else { anim = AN_NONE; surf_destroy(); }
+    }
     if (bar_presumed && !now_) {
         /* the desktop we switch to never gets a bar while the switch plays: a bar that was up slides out with the
          * desktop it belongs to (like one of its windows) and is removed when the switch is done; then the bar is
@@ -2085,6 +2109,7 @@ static void bar_update_ex(int mv, int now_) {
         if (switch_until && t < switch_until) { pend_at = switch_until; return; }
     }
     int want = visible && !(bar_autohide && tiled_here) && !(bar_autohide && presumed_hide), cur = surf && anim != AN_OUT;
+    if (want && surf && anim == AN_OUT && desk_ms) { anim = AN_NONE; surf_destroy(); }   /* gone with its desktop: a new bar for this one */
     if (want && surf && anim == AN_OUT) {   /* wanted again while leaving: turn around from where it is */
         long long el = t - anim_t0; if (el > anim_ms) el = anim_ms;
         anim = AN_IN; anim_t0 = t - (anim_ms - el); pend_at = 0; need_draw = 1; return; }
@@ -2119,12 +2144,12 @@ static void bar_update_ex(int mv, int now_) {
 static void bar_update(void) { bar_update_ex(0, 1); }
 static void anim_tick(void) {
     long long t = now_ms();
-    if (anim == AN_OUT && t - anim_t0 >= anim_ms) { surf_destroy(); anim = AN_NONE; }
+    if (anim == AN_OUT && (t - anim_t0 >= anim_ms || (desk_ms && t - desk_t0 >= desk_ms))) { surf_destroy(); anim = AN_NONE; }
     if (pend_at && t >= pend_at) { pend_at = 0; switch_until = 0; bar_update_ex(0, 1); }
     if (popwait_until && t >= popwait_until) { popwait_until = 0; pop_force = 1; bar_update_ex(0, 1); pop_force = 0; }
     if (bar_autohide && t >= next_poll) { next_poll = t + POLL_MS; bar_recheck(); }
     if (!anim) return;
-    if (t - anim_t0 >= anim_ms) { if (anim == AN_OUT) surf_destroy(); anim = AN_NONE; }
+    if (t - anim_t0 >= anim_ms && !(anim == AN_OUT && desk_ms)) { if (anim == AN_OUT) surf_destroy(); anim = AN_NONE; }
     need_draw = 1;
 }
 static void desk_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h) {

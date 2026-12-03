@@ -13,13 +13,13 @@ static char HOME_[1024], PREFS[1100], WAYBAR[1100], WAYBAR_CSS[1100], HYPRIDLE[1
 
 /* ------------------------------------------------------------------ prefs */
 enum { P_REPRATE, P_REPDELAY, P_MSENS, P_MNAT, P_TPNAT, P_TPTAP, P_TPDWT, P_TPSCROLL, P_NIGHTON, P_NIGHTTEMP,
-       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, P_BARAPPEARCURVE, P_WSANIM, P_WSMS, P_WSCURVE, P_BARPOPHALF, P_POPCLOSEMS, NP };
+       P_CLOCK24, P_SHOWDATE, P_SHOWSEC, P_BATPCT, P_LOCKMIN, P_SCREENOFF, P_BARFONT, P_BAROPACITY, P_BARAUTOHIDE, P_BARANIM, P_BARPRESUMED, P_BARAPPEAR, P_BARAPPEARMS, P_BARAPPEARCURVE, P_WSANIM, P_WSMS, P_WSCURVE, P_BARPOPHALF, P_POPCLOSEMS, P_POPOPENMS, NP };
 static const char *pkey[NP] = { "kbRepeatRate", "kbRepeatDelay", "mouseSens", "mouseNatural", "tpNatural", "tpTap", "tpDwt", "tpScroll",
-    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs", "barAppearCurve", "wsAnim", "wsMs", "wsCurve", "barPopHalf", "popupCloseMs" };
+    "nightOn", "nightTemp", "clock24h", "showDate", "showSeconds", "batteryPct", "lockMin", "screenOffMin", "barFont", "barOpacity", "barAutoHide", "barAnim", "barPresumedOff", "barAppear", "barAppearMs", "barAppearCurve", "wsAnim", "wsMs", "wsCurve", "barPopHalf", "popupCloseMs", "popupOpenMs" };
 enum { PT_INT, PT_FLOAT, PT_BOOL };
 static const int ptype[NP] = { PT_INT, PT_INT, PT_FLOAT, PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_FLOAT, PT_BOOL, PT_INT,
-    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT };
-static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250, 0, 0, 400, 0, 0, 230 };
+    PT_BOOL, PT_BOOL, PT_BOOL, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_BOOL, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_INT, PT_BOOL, PT_INT, PT_INT };
+static double P[NP] = { 35, 250, 0.0, 0, 0, 1, 0, 1.0, 0, 4000, 0, 1, 0, 1, 10, 11, 15, 100, 0, 0, 0, 2, 250, 0, 0, 400, 0, 0, 230, 230 };
 static Str extra;   /* keys we don't know, kept as raw JSON text */
 
 static void prefs_cb(void *ctx, char path[][128], int d, const char *v, int s) {
@@ -256,6 +256,7 @@ static void build(void) {
         range(pref("Appear duration (ms)", T_INT, P_BARAPPEARMS, "How long the appear animation takes."), 0, 1500, 50),
         bcurve,
         pref("Share close time with popups", T_BOOL, P_BARPOPHALF, "When popups (Settings, Wi-Fi...) are open as the bar closes, they close first and the bar after. On: popups get the first half of the Appear duration and the bar the second, so together they take exactly as long as the bar alone. Off: popups take the Popup close duration, then the bar its full Appear duration."),
+        range(pref("Popup open duration (ms)", T_INT, P_POPOPENMS, "How long a bar popup (Settings, Wi-Fi, menus...) takes to slide down when it opens. 0 = there at once."), 0, 1500, 10),
         range(pref("Popup close duration (ms)", T_INT, P_POPCLOSEMS, "How long a bar popup (Settings, Wi-Fi, menus...) takes to slide up when it closes. 0 = gone at once."), 0, 1500, 10),
         pref("Bar presumed off", T_BOOL, P_BARPRESUMED, "Switching desktops always leaves the bar off: a bar that was up slides away with its desktop, and nothing is drawn on the one you switch to. It comes back when that desktop asks for it (its last tiled window closes or floats) or with Super+Space."),
         act("Hide / show bar", A_BARTOGGLE, "Same as Super+Space."));

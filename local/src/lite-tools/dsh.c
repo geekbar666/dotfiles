@@ -88,18 +88,19 @@ static void anims_cb(void *ctx, char path[][128], int d, const char *v, int s) {
     else if (!strcmp(path[2], "overridden")) a->over = !strcmp(v, "true");
     else if (!strcmp(path[2], "enabled")) a->en = !strcmp(v, "true");
 }
-static int moveanim_lock(char *path, size_t n) {
-    const char *rt = getenv("XDG_RUNTIME_DIR"); snapf(path, n, "%s/dsh-moveanim", rt && *rt ? rt : "/tmp");
+/* the same trick for any leaf (windowsMove for closing, windowsIn for opening, 2026-12-03): one state file per leaf */
+static int anim_lock(const char *leaf, char *path, size_t n) {
+    const char *rt = getenv("XDG_RUNTIME_DIR"); snapf(path, n, "%s/dsh-anim-%s", rt && *rt ? rt : "/tmp", leaf);
     char lk[1200]; snapf(lk, sizeof lk, "%s.lock", path);
     int fd = open(lk, O_RDWR | O_CREAT, 0600); if (fd >= 0) flock(fd, LOCK_EX);
     return fd;
 }
-static void moveanim_set(int ms) {
-    char path[1100]; int fd = moveanim_lock(path, sizeof path);
+static void anim_set(const char *leaf, int ms, int lin) {
+    char path[1100]; int fd = anim_lock(leaf, path, sizeof path);
     char *st = slurp(path); int cnt = 0; if (st) cnt = atoi(st);
-    if (cnt <= 0) {   /* first one: remember what windowsMove does now (its own values or what it inherits) */
+    if (cnt <= 0) {   /* first one: remember what the leaf does now (its own values or what it inherits) */
         static Anims as; as.n = 0; char *j = hypr("j/animations"); json_walk(j, anims_cb, &as); free(j);
-        const char *chain[] = { "windowsMove", "windows", "global" }; Anim *e = NULL;
+        const char *chain[] = { leaf, strncmp(leaf, "fade", 4) ? "windows" : "fade", "global" }; Anim *e = NULL;
         for (int c = 0; c < 3 && !e; c++) for (int i = 0; i < as.n; i++) if (!strcmp(as.a[i].name, chain[c]) && as.a[i].over) { e = &as.a[i]; break; }
         char o[256]; snapf(o, sizeof o, "1 %s %.2f %s\n", e && e->en ? "true" : "false", e ? e->speed : 8.0, e && *e->bez ? e->bez : "default");
         spit(path, o);
@@ -107,19 +108,29 @@ static void moveanim_set(int ms) {
         char o[256]; const char *sp = strchr(st, ' '); snapf(o, sizeof o, "%d%s", cnt + 1, sp ? sp : "\n"); spit(path, o);
     }
     free(st);
-    hyprf("eval hl.animation({ leaf = \"windowsMove\", enabled = true, speed = %.2f, bezier = \"%s\" })", ms / 100.0, slide_lin ? "linear" : "default");
+    if (ms <= 0) hyprf("eval hl.animation({ leaf = \"%s\", enabled = false })", leaf);   /* 0 ms: no animation */
+    else hyprf("eval hl.animation({ leaf = \"%s\", enabled = true, speed = %.2f, bezier = \"%s\" })", leaf, ms / 100.0, lin ? "linear" : "default");
     if (fd >= 0) close(fd);
 }
-static void moveanim_restore(void) {
-    char path[1100]; int fd = moveanim_lock(path, sizeof path);
+static void anim_restore(const char *leaf) {
+    char path[1100]; int fd = anim_lock(leaf, path, sizeof path);
     char *st = slurp(path); int cnt = 0; char en[16] = "true", bez[64] = "default"; double sp = 8;
     if (st) sscanf(st, "%d %15s %lf %63s", &cnt, en, &sp, bez);
     if (cnt <= 1) {
-        if (st) hyprf("eval hl.animation({ leaf = \"windowsMove\", enabled = %s, speed = %.2f, bezier = \"%s\" })", en, sp, bez);
+        if (st) hyprf("eval hl.animation({ leaf = \"%s\", enabled = %s, speed = %.2f, bezier = \"%s\" })", leaf, en, sp, bez);
         unlink(path);
     } else { char o[256]; const char *r = strchr(st, ' '); snapf(o, sizeof o, "%d%s", cnt - 1, r ? r : "\n"); spit(path, o); }
     free(st);
     if (fd >= 0) close(fd);
+}
+static void moveanim_set(int ms) { anim_set("windowsMove", ms, slide_lin); }
+static void moveanim_restore(void) { anim_restore("windowsMove"); }
+/* open time: "popupOpenMs" in prefs.json (Menu Bar › Popup open duration), default 230 */
+static int popup_open_ms(void) {
+    char p[1100]; snapf(p, sizeof p, "%s/.config/lite/prefs.json", getenv("HOME") ? getenv("HOME") : "");
+    char *t = slurp(p), *o; int ms = SLIDE_MS;
+    if (t && (o = strstr(t, "\"popupOpenMs\":"))) { ms = atoi(o + 14); if (ms < 0) ms = 0; if (ms > 3000) ms = 3000; }
+    free(t); return ms;
 }
 static int slide_up(const char *addr) {   /* returns 1 if the window was found and moved */
     static Clients cs; get_clients(&cs);
@@ -195,6 +206,26 @@ static int cmd_popup(int argc, char **argv) {
             char self[4096]; ssize_t k = readlink("/proc/self/exe", self, sizeof self - 1);
             if (k > 0) { self[k] = 0; execl(self, "dsh", "watch", name, (char *)NULL); }
             _exit(1);
+        }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+    /* open time (2026-12-03): Hyprland slides it in with windowsIn (inherits the global 800 ms); set it to our time
+     * until the popup has opened and finished, then put it back. 0 ms: no slide at all. */
+    int oms = popup_open_ms();
+    anim_set("windowsIn", oms, 0); anim_set("fadeIn", oms, 0);
+    if ((pid = fork()) == 0) {
+        setsid();
+        if (fork() == 0) {
+            for (int k = 0; k < 150; k++) {   /* wait (at most 3 s) for the popup to appear */
+                static Clients c2; get_clients(&c2); int found = 0;
+                for (int i = 0; i < c2.n; i++) if (!strcmp(c2.c[i].cls, "ds-popup") && !strcmp(c2.c[i].title, name)) found = 1;
+                if (found) break;
+                sleep_ms(20);
+            }
+            sleep_ms(oms + 50);
+            anim_restore("windowsIn"); anim_restore("fadeIn");
+            _exit(0);
         }
         _exit(0);
     }

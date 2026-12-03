@@ -18,7 +18,7 @@
   "barFont": 13,
   "barOpacity": 100,
   "barAutoHide": true,
-  "barAnim": 1,
+  "barAnim": 0,
   "barPresumedOff": true,
   "barAppear": 2,
   "barAppearMs": 1000,
@@ -27,5 +27,6 @@
   "wsMs": 150,
   "wsCurve": 1,
   "barPopHalf": true,
-  "popupCloseMs": 230
+  "popupCloseMs": 230,
+  "popupOpenMs": 230
 }
