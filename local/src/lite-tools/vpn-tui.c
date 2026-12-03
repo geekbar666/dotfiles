@@ -5,12 +5,12 @@
  * r refresh · q/Esc quit */
 #include "lt.h"
 
-enum { R_CONNECT, R_DISCONNECT, R_COUNTRY, R_KS, R_IPV6, R_SIGNIN, R_SIGNOUT, R_INFO, R_HEAD };
+enum { R_CONNECT, R_DISCONNECT, R_COUNTRY, R_KS, R_AUTO, R_IPV6, R_SIGNIN, R_SIGNOUT, R_INFO, R_HEAD };
 typedef struct { int kind; char label[96], right[48], code[8]; } Row;
 static Row rows[160]; static int nr, sel, off;
 
 static int logged = -1, tier, have_error;
-static char account[96], status[32] = "", server[48], country[64], city[64], load[8], proto[24], ks[16], ipv6[8];
+static char account[96], status[32] = "", server[48], country[64], city[64], load[8], proto[24], ks[16], ipv6[8], autoc[8];
 static char msg[256] = "loading…", busy_text[96];
 static Job state_job, act_job, nm_job;
 static char nm_seen[256];
@@ -48,6 +48,7 @@ static void parse_state(void) {
         else if (!strcmp(f[0], "tier")) tier = atoi(f[1]);
         else if (!strcmp(f[0], "status")) snapf(status, sizeof status, "%s", f[1]);
         else if (!strcmp(f[0], "ks")) snapf(ks, sizeof ks, "%s", f[1]);
+        else if (!strcmp(f[0], "auto")) snapf(autoc, sizeof autoc, "%s", f[1]);
         else if (!strcmp(f[0], "ipv6")) snapf(ipv6, sizeof ipv6, "%s", f[1]);
         else if (!strcmp(f[0], "server") && k >= 6) {
             snapf(server, sizeof server, "%s", f[1]); snapf(country, sizeof country, "%s", f[2]);
@@ -76,6 +77,7 @@ static void parse_state(void) {
             add(R_INFO, t.s, "", ""); free(t.s);
         }
         add(R_HEAD, "", "", "");
+        add(R_AUTO, "Connect at login", autoc, "");
         add(R_KS, "Kill switch", ks, "");
         add(R_IPV6, "IPv6", ipv6, "");
         add(R_SIGNOUT, "Sign out", account, "");
@@ -102,7 +104,8 @@ static void draw(const char *prompt_line, int curx) {
         if (server[0]) {
             snapf(l, sizeof l, "%s · %s%s%s", server, city, city[0] ? ", " : "", country); putn(3, 5, l, 0, inner - 5);
             snapf(l, sizeof l, "load %s%% · %s", load, proto); putn(4, 5, l, A_GREY, inner - 5);
-        } else putn(3, 5, tier ? "Plus plan" : "free plan", A_GREY, inner - 5);
+        } else if (!strcmp(ks, "always")) putn(3, 5, "internet blocked until you connect", A_GREY, inner - 5);
+        else putn(3, 5, tier ? "Plus plan" : "free plan", A_GREY, inner - 5);
     }
     int top = 6, nrows = H - 2 - top;
     if (sel < off) off = sel;
@@ -146,7 +149,9 @@ static void act(const char *doing, const char *cmd) {
 static void act_done(void) {
     char *t = trim(act_job.out.s), *last = NULL, *line;
     for (char *s = t; (line = strsep(&s, "\n"));) { line = trim(line); if (*line && !strstr(line, "backend not found")) last = line; }
-    if (act_job.rc) snapf(msg, sizeof msg, "%s", last ? last : "failed");
+    if (act_job.rc && last && strstr(last, "connectivity") && !strcmp(ks, "always") && strstr(busy_text, "Disconnect"))
+        snapf(msg, sizeof msg, "off · internet blocked (kill switch: always)");   /* the CLI checks the net after, which the kill switch blocks */
+    else if (act_job.rc) snapf(msg, sizeof msg, "%s", last ? last : "failed");
     else msg[0] = 0;
     refresh();
 }
@@ -172,9 +177,18 @@ static void choose(void) {
     case R_COUNTRY:
         snapf(cmd, sizeof cmd, "protonvpn connect --country %s", r->code);
         { char d[96]; snapf(d, sizeof d, "Connecting to %s…", r->label); act(d, cmd); } break;
-    case R_KS:
-        snapf(cmd, sizeof cmd, "protonvpn config set kill-switch %s", strcmp(ks, "off") ? "off" : "standard");
-        act("Saving…", cmd); break;
+    case R_KS: {   /* off → on → always (always = blocks the internet whenever the VPN is off, even at boot) */
+        const char *next = !strcmp(ks, "off") ? "on" : !strcmp(ks, "on") ? "always" : "off";
+        snapf(cmd, sizeof cmd, "\"%s\" ks %s", state_cmd(), next);
+        act("Saving…", cmd); break; }
+    case R_AUTO: {   /* a flag file read by ~/.local/bin/vpn-autoconnect (started from hyprland.lua) */
+        char f[512]; const char *h = getenv("HOME");
+        snapf(f, sizeof f, "%s/.config/lite/vpn-autoconnect", h ? h : "");
+        if (!strcmp(autoc, "on")) { unlink(f); snapf(autoc, sizeof autoc, "off"); }
+        else { int fd = open(f, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); snapf(autoc, sizeof autoc, "on"); }
+        snapf(rows[sel].right, sizeof rows[sel].right, "%s", autoc);
+        snapf(msg, sizeof msg, "%s", !strcmp(autoc, "on") ? "connects after you unlock at login" : "won't connect at login");
+        break; }
     case R_IPV6:
         snapf(cmd, sizeof cmd, "protonvpn config set ipv6 %s", strcmp(ipv6, "on") ? "on" : "off");
         act("Saving…", cmd); break;

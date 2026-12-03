@@ -6,11 +6,24 @@
 #   server  NAME  COUNTRY  CITY  LOAD  PROTOCOL      (only when connected)
 #   ks      off|standard  ipv6  on|off
 #   country CODE  NAME  SERVERS  BESTLOAD           (servers this plan can use)
+#   auto    on|off                                  (connect at login: ~/.config/lite/vpn-autoconnect exists)
+# vpn-state ks off|on|always : set Proton's kill switch (always = permanent: saved in NetworkManager, blocks
+#   all traffic from boot until the VPN is up; the CLI can't set it). Same call the Proton app makes.
 import asyncio, os, sys
 os.environ.setdefault("PYTHONWARNINGS", "ignore")
 import warnings; warnings.simplefilter("ignore")
 from proton.vpn.core.api import ProtonVPNAPI
 from proton.vpn.core.session_holder import ClientTypeMetadata
+
+AUTO = os.path.expanduser("~/.config/lite/vpn-autoconnect")
+
+async def set_ks(word):
+    api = ProtonVPNAPI(ClientTypeMetadata(type="cli"))
+    settings = await api.load_settings()
+    await api.get_vpn_connector()
+    settings.killswitch = {"off": 0, "on": 1, "always": 2}[word]
+    await api.save_settings(settings)
+    print("kill switch", word)
 
 def out(*f): print("\t".join(str(x).replace("\t", " ") for x in f))
 
@@ -20,7 +33,8 @@ async def main():
     if not api.is_user_logged_in():
         out("login", 0); return
     out("login", 1); out("account", api.account_name); out("tier", api.user_tier)
-    out("ks", "off" if not settings.killswitch else "standard")
+    out("ks", {0: "off", 1: "on", 2: "always"}.get(settings.killswitch, "off"))
+    out("auto", "on" if os.path.exists(AUTO) else "off")
     out("ipv6", "on" if settings.ipv6 else "off")
     sl = api.server_list
     if sl is None or sl.expired or sl.loads_expired:
@@ -43,5 +57,7 @@ async def main():
     for code, (name, n, load) in sorted(by.items(), key=lambda kv: kv[1][0]):
         out("country", code, name, n, load)
 
-try: asyncio.run(main())
+try:
+    if len(sys.argv) == 3 and sys.argv[1] == "ks": asyncio.run(set_ks(sys.argv[2]))
+    else: asyncio.run(main())
 except Exception as e: out("error", f"{type(e).__name__}: {e}"); sys.exit(1)

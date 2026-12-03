@@ -1,0 +1,17 @@
+#!/bin/sh
+# vpn-autoconnect: connects Proton VPN at login (2026-12-03). Started by hyprland.lua; does nothing unless
+# ~/.config/lite/vpn-autoconnect exists (toggled in vpn-tui: "Connect at login").
+# Waits for the login lock (hyprlock) first: Proton's sign-in lives in the keyring, which opens on unlock.
+# With the kill switch on "always", the internet is blocked until this has connected.
+[ -e "$HOME/.config/lite/vpn-autoconnect" ] || exit 0
+locked() { pgrep -u "$(id -u)" -x hyprlock >/dev/null; }
+i=0; while [ "$i" -lt 50 ] && ! locked; do i=$((i + 1)); sleep 0.2; done
+while locked; do sleep 0.5; done
+up() { nmcli -t -f NAME,TYPE con show --active | grep -q '^ProtonVPN .*:wireguard$'; }
+for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    up && exit 0
+    timeout 90 protonvpn connect >/dev/null 2>&1
+    up && exit 0
+    sleep $((try < 4 ? 5 : 20))   # Wi-Fi may still be connecting
+done
+notify-send -u critical "VPN didn't connect" "Open the VPN menu (ds vpn) to try again." 2>/dev/null

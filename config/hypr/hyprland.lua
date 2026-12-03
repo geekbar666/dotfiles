@@ -9,6 +9,8 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 hl.on("hyprland.start", function()
     -- hyprlock is the login screen: SDDM auto-logs in, then this locks the session right away
     hl.exec_cmd("ds login-lock")
+    -- Proton VPN at login (2026-12-03): waits for unlock, connects; off unless ~/.config/lite/vpn-autoconnect exists (vpn-tui toggles it). Undo: delete line
+    hl.exec_cmd("~/.local/bin/vpn-autoconnect")
     -- nm-applet removed 2026-11-29 (all Wi-Fi passwords stored in NetworkManager; bar menu = ds wifi). Undo: uncomment
     -- hl.exec_cmd("sh ~/.local/bin/nm-applet-after-unlock")
     -- video wallpaper: 1080p30 H.264, hardware-decoded (VA-API), muted, looping.
