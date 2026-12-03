@@ -1,11 +1,11 @@
 -- Windows-Explorer-style "details" view for yazi (2026-12-01).
 -- Square box, column header (Name | Date modified | Type | Size); click a header to sort by it,
--- click it again to flip the order. Delete this file (and yazi.toml) to get stock yazi back.
+-- click it again to flip the order. The date header cycles modified ▼ ▲ → added ▼ ▲ (2026-12-03). Delete this file (and yazi.toml) to get stock yazi back.
 
 local GAP = 2
 local COLS = {
 	{ key = "name", title = "Name",          sorts = { natural = true, alphabetical = true }, sort = "natural",   rev = false },
-	{ key = "date", title = "Date modified", sorts = { mtime = true },                        sort = "mtime",     rev = true, w = 19 },
+	{ key = "date", title = "Date modified", sorts = { mtime = true, btime = true },          sort = "mtime",     rev = true, w = 19 },
 	{ key = "type", title = "Type",          sorts = { extension = true },                    sort = "extension", rev = false, w = 14 },
 	{ key = "size", title = "Size",          sorts = { size = true },                         sort = "size",      rev = true, w = 9 },
 }
@@ -48,8 +48,11 @@ local function ftype(f)
 	return ext and ext ~= "" and (ext:upper() .. " File") or "File"
 end
 
-local function fdate(f)
-	local t = math.floor(f.cha.mtime or 0)
+-- the date column shows "Date added" (birth time: a copy or download gets a new one, a move keeps it) while
+-- sorting by it, otherwise "Date modified"
+local function by_added(pref) return pref.sort_by == "btime" end
+local function fdate(f, added)
+	local t = math.floor((added and f.cha.btime or f.cha.mtime) or 0)
 	return t == 0 and "" or os.date("%m/%d/%Y %I:%M %p", t)
 end
 
@@ -71,7 +74,8 @@ function DetailsHeader:redraw()
 	for n, col in ipairs(cols) do
 		local c = COLS[col.i]
 		local active = c.sorts[pref.sort_by]
-		local label = c.title .. (active and (pref.sort_reverse and " ▼" or " ▲") or "")
+		local title = c.key == "date" and by_added(pref) and "Date added" or c.title
+		local label = title .. (active and (pref.sort_reverse and " ▼" or " ▲") or "")
 		spans[#spans + 1] = ui.Span(fit(label, col.w, c.key == "size")):style(active and bright or dim)
 		if n < #cols then spans[#spans + 1] = ui.Span(" │"):style(ui.Style():fg("#4d4d4d")) end
 	end
@@ -84,9 +88,18 @@ function DetailsHeader:click(event, up)
 	for n, col in ipairs(cols) do
 		if x < col.x + col.w + GAP or n == #cols then
 			local c, pref = COLS[col.i], self._tab.pref
-			local rev = c.rev
-			if c.sorts[pref.sort_by] then rev = not pref.sort_reverse end
-			ya.emit("sort", { c.sort, reverse = rev, dir_first = true })
+			local sort, rev = c.sort, c.rev
+			if c.key == "date" then
+				-- cycle: modified newest → oldest, modified oldest → newest, added newest → oldest, added oldest → newest
+				local cur, r = pref.sort_by, pref.sort_reverse
+				if cur == "mtime" and r then sort, rev = "mtime", false
+				elseif cur == "mtime" then sort, rev = "btime", true
+				elseif cur == "btime" and r then sort, rev = "btime", false
+				else sort, rev = "mtime", true end
+			elseif c.sorts[pref.sort_by] then
+				rev = not pref.sort_reverse
+			end
+			ya.emit("sort", { sort, reverse = rev, dir_first = true })
 			return
 		end
 	end
@@ -102,7 +115,8 @@ function Current:redraw()
 
 	local cols = layout(self._area.w - 2)
 	local name_w = cols[1].w + 1
-	local cell = { date = fdate, type = ftype, size = fsize }
+	local added = by_added(self._tab.pref)
+	local cell = { date = function(f) return fdate(f, added) end, type = ftype, size = fsize }
 	local rows = {}
 	for _, f in ipairs(files) do
 		local entity = Entity:new(f)
