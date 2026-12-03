@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Proton VPN
+Comment=Connect to Proton VPN (vpn-tui)
+Exec=sh -c '"$HOME/.local/bin/ds" vpn'
+Icon=network-vpn
+Terminal=false
+Categories=Network;

@@ -21,12 +21,12 @@
   "barAnim": 0,
   "barPresumedOff": true,
   "barAppear": 2,
-  "barAppearMs": 1000,
+  "barAppearMs": 100,
   "barAppearCurve": 1,
   "wsAnim": 0,
   "wsMs": 150,
   "wsCurve": 1,
   "barPopHalf": true,
-  "popupCloseMs": 230,
-  "popupOpenMs": 230
+  "popupCloseMs": 200,
+  "popupOpenMs": 200
 }

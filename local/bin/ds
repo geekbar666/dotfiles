@@ -101,6 +101,7 @@ settings)       # System Preferences
 wifi)       popup 52x22 wifi-tui ;;   # nmtui is still there for advanced setup
 bluetooth)  popup 52x22 bt-tui ;;
 sound)      popup 52x14 sound-tui ;;
+vpn)        popup 52x18 vpn-tui ;;    # Proton VPN (replaced the GTK app, 2026-12-03)
 prefs)      popup 104x28 system-prefs "$2" ;;
 about)      # About This Computer: fastfetch with its normal colours
     popup 92x20 sh -c 'clear; fastfetch --structure "Title:Separator:OS:Host:Kernel:Uptime:Packages:WM:CPU:GPU:Memory:Swap:Disk:LocalIp:Battery:Break:Colors"; printf "\n  press any key"; stty -echo -icanon; dd bs=1 count=1 >/dev/null 2>&1' ;;

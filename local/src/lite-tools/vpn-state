@@ -1,0 +1,47 @@
+#!/usr/bin/python3 -I
+# vpn-state: prints Proton VPN state as tab-separated lines for vpn-tui (2026-12-03).
+# Reads Proton's own library (same session as the protonvpn CLI); changes nothing.
+#   login   0|1          account NAME      tier N
+#   status  Connected|Connecting|Disconnected|...
+#   server  NAME  COUNTRY  CITY  LOAD  PROTOCOL      (only when connected)
+#   ks      off|standard  ipv6  on|off
+#   country CODE  NAME  SERVERS  BESTLOAD           (servers this plan can use)
+import asyncio, os, sys
+os.environ.setdefault("PYTHONWARNINGS", "ignore")
+import warnings; warnings.simplefilter("ignore")
+from proton.vpn.core.api import ProtonVPNAPI
+from proton.vpn.core.session_holder import ClientTypeMetadata
+
+def out(*f): print("\t".join(str(x).replace("\t", " ") for x in f))
+
+async def main():
+    api = ProtonVPNAPI(ClientTypeMetadata(type="cli"))
+    settings = await api.load_settings()
+    if not api.is_user_logged_in():
+        out("login", 0); return
+    out("login", 1); out("account", api.account_name); out("tier", api.user_tier)
+    out("ks", "off" if not settings.killswitch else "standard")
+    out("ipv6", "on" if settings.ipv6 else "off")
+    sl = api.server_list
+    if sl is None or sl.expired or sl.loads_expired:
+        try: sl = await api.refresher.get_up_to_date_server_list()
+        except Exception: sl = api.server_list
+    connector = await api.get_vpn_connector()
+    state = connector.current_state
+    out("status", type(state).__name__)
+    conn = state.context.connection
+    if conn and conn.server_name:
+        s = sl.get_by_name(conn.server_name) if sl else None
+        out("server", conn.server_name, s.exit_country_name if s else "", (s.city or "") if s else "",
+            s.load if s else "", conn.protocol)
+    if not sl: return
+    by = {}
+    for s in sl:
+        if s.tier > api.user_tier or not s.enabled or s.under_maintenance: continue
+        c = by.setdefault(s.exit_country, [s.exit_country_name, 0, 101])
+        c[1] += 1; c[2] = min(c[2], s.load)
+    for code, (name, n, load) in sorted(by.items(), key=lambda kv: kv[1][0]):
+        out("country", code, name, n, load)
+
+try: asyncio.run(main())
+except Exception as e: out("error", f"{type(e).__name__}: {e}"); sys.exit(1)

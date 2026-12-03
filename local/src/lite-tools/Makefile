@@ -1,6 +1,6 @@
 # lite desktop tools in C (2026-11-29). `make install` builds and copies to ~/.local/bin.
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-function -Wno-format-truncation
-BIN = dsh menu-tui cal-tui wifi-tui bt-tui sound-tui run-tui system-prefs notif-tui litebar claude-whip
+BIN = dsh menu-tui cal-tui wifi-tui bt-tui sound-tui run-tui system-prefs notif-tui vpn-tui litebar claude-whip
 DEST ?= $(HOME)/.local/bin
 
 all: $(BIN)
@@ -25,6 +25,7 @@ system-prefs: system-prefs.c lt.h   # needs libm (colour picker, 2026-11-30)
 	strip $@
 install: all
 	for b in $(BIN); do install -m 755 $$b $(DEST)/$$b.new && mv -f $(DEST)/$$b.new $(DEST)/$$b; done
+	install -m 755 vpn-state $(DEST)/vpn-state   # Python helper for vpn-tui (2026-12-03)
 clean:
 	rm -f $(BIN)
 .PHONY: all install clean
