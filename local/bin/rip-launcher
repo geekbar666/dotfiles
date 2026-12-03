@@ -1,0 +1,5 @@
+#!/bin/sh
+# rip launcher (Minecraft): the built app from ~/rip-launcher; rebuild after changes with: cd ~/rip-launcher; npx vite build
+cd "$HOME/rip-launcher" || exit 1
+[ -f dist/index.html ] || npx vite build >/dev/null 2>&1
+exec ./node_modules/.bin/electron --ozone-platform=wayland electron/main.cjs "$@"
