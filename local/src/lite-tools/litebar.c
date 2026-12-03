@@ -86,7 +86,7 @@ static long long anim_t0, pend_at; static int anim_ms;
 static int ws_ms = 800; static double bz[4] = { 0, .75, .15, 1 };
 /* Hyprland's workspaces style as motion: fraction of the screen width / height it moves, and whether it fades */
 static double ws_dxf = 1, ws_dyf, scr_h = 1080; static int ws_fade;
-static int bar_anim, cur_ws, ws_mv;   /* bar_anim: 0 Window, 1 Offset */
+static int bar_anim, cur_ws, ws_mv, prev_ws;   /* bar_anim: 0 Window, 1 Offset */
 /* "Bar presumed off" ("barPresumedOff"): a desktop you switch to counts as having no bar until the switch animation has
  * finished; nothing changes while it plays (an old bar stays up), then the bar is set for the new desktop at once. */
 static int bar_presumed; static long long switch_until, next_poll;
@@ -850,7 +850,7 @@ static void tiled_check(void) {
     if (ws && cl) {
         char *p = strstr(ws, "\"id\":"); int id = p ? atoi(p + 5) : 0;
         /* a desktop switch, whatever order Hyprland's events come in (activewindow arrives before workspacev2) */
-        if (id > 0 && cur_ws > 0 && id != cur_ws) ws_mv = id > cur_ws ? -1 : 1;
+        if (id > 0 && cur_ws > 0 && id != cur_ws) { ws_mv = id > cur_ws ? -1 : 1; prev_ws = cur_ws; }
         if (id > 0) cur_ws = id;
         for (char *c = strstr(cl, "\"address\":"); c; ) {
             char *nx = strstr(c + 1, "\"address\":"), save = 0;
@@ -2070,7 +2070,9 @@ static void bar_hiding(int popups_done) { if (!popups_done) pop_close_ex(0); tip
 /* popups first, then the bar (2026-12-02): when the bar closes on the same desktop and popups are open, they're asked
  * to close (they slide up behind the bar) and the bar starts its own close when their time is up (2026-12-03: a set
  * time, not polling for them to be gone, so popups + bar add up exactly) */
-static long long popwait_until; static int pop_force, pop_waited;   /* pop_waited: this close waited for popups */
+static long long popwait_until; static int pop_force, pop_waited;
+/* "Bar presumed off" on: the popups left on the old desktop close once the switch animation is done (2026-12-03) */
+static long long popkill_at; static int popkill_ws;   /* pop_waited: this close waited for popups */
 static int popups_exist(void) { char *c = hypr_ask("j/clients"); int r = c && strstr(c, "\"class\": \"ds-popup\"") != NULL; free(c); return r; }
 static void bar_update_ex(int mv, int now_) {
     long long t = now_ms();
@@ -2097,8 +2099,9 @@ static void bar_update_ex(int mv, int now_) {
          * set for the new desktop at once */
         if (mv && ws_ms > 0) {
             switch_until = pend_at = t + ws_ms;
+            if (prev_ws > 0) { popkill_at = t + ws_ms; popkill_ws = prev_ws; }
             if (surf && anim != AN_OUT) {
-                bar_hiding(0);
+                tip_hide(); tip_kind = -1;   /* its popups stay with their desktop while it slides, then close */
                 if (ws_dxf || ws_dyf || ws_fade) {   /* away with its desktop: same motion as Hyprland's switch */
                     anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
                     anim_ms = ws_ms; anim_t0 = t; need_draw = 1; }
@@ -2116,6 +2119,15 @@ static void bar_update_ex(int mv, int now_) {
     if (want == cur) { pend_at = 0; popwait_until = 0; pop_waited = 0; return; }   /* nothing to change (also cancels an Offset / popup wait) */
     if (!want) {   /* hide: a desktop switch takes it instantly; otherwise the appear animation backwards (2026-12-02) */
         pend_at = 0;
+        if (mv) {   /* leaving its desktop (2026-12-03): the bar's popups stay open there (they leave with it like any window) */
+            popwait_until = 0; pop_waited = 0; tip_hide(); tip_kind = -1;
+            if (bar_anim == 0 && ws_ms > 0 && (ws_dxf || ws_dyf || ws_fade)) {   /* Window: slides away with its desktop */
+                anim = AN_OUT; anim_dx = mv * ws_dxf * bar_w; anim_dy = mv * ws_dyf * scr_h; anim_fade = ws_fade; anim_curve = 0;
+                anim_ms = ws_ms; anim_t0 = t; need_draw = 1;
+                zwlr_layer_surface_v1_set_exclusive_zone(lsurf, 0); wl_surface_commit(surf);
+                return; }
+            anim = AN_NONE; surf_destroy(); return;
+        }
         if (!mv && !pop_force && popups_exist()) {   /* the bar starts exactly when the popups' time is up */
             if (!popwait_until) { pop_used_ms = pop_close_ex(1); popwait_until = t + (pop_used_ms > 0 ? pop_used_ms : 1); pop_waited = 1; }
             return; }
@@ -2146,6 +2158,7 @@ static void anim_tick(void) {
     long long t = now_ms();
     if (anim == AN_OUT && (t - anim_t0 >= anim_ms || (desk_ms && t - desk_t0 >= desk_ms))) { surf_destroy(); anim = AN_NONE; }
     if (pend_at && t >= pend_at) { pend_at = 0; switch_until = 0; bar_update_ex(0, 1); }
+    if (popkill_at && t >= popkill_at) { char c[48]; snprintf(c, sizeof c, "dsh close 0 ws %d", popkill_ws); popkill_at = 0; if (popkill_ws != cur_ws) spawn(c); }
     if (popwait_until && t >= popwait_until) { popwait_until = 0; pop_force = 1; bar_update_ex(0, 1); pop_force = 0; }
     if (bar_autohide && t >= next_poll) { next_poll = t + POLL_MS; bar_recheck(); }
     if (!anim) return;

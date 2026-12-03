@@ -7,10 +7,13 @@
 #include "lt.h"
 #include <sys/file.h>
 
-typedef struct { char addr[64], cls[128], title[512]; } Client;
+typedef struct { char addr[64], cls[128], title[512]; int ws; } Client;
 typedef struct { Client c[256]; int n; } Clients;
 static void clients_cb(void *ctx, char path[][128], int d, const char *v, int s) {
     Clients *cs = ctx; (void)s;
+    if (d == 3 && !strcmp(path[1], "workspace") && !strcmp(path[2], "id")) {   /* which desktop it's on (2026-12-03) */
+        int i = atoi(path[0]); if (i >= 0 && i < cs->n) cs->c[i].ws = atoi(v);
+        return; }
     if (d != 2) return;
     int i = atoi(path[0]); if (i < 0 || i >= 256) return;
     if (i >= cs->n) { for (int k = cs->n; k <= i; k++) memset(&cs->c[k], 0, sizeof(Client)); cs->n = i + 1; }
@@ -19,6 +22,7 @@ static void clients_cb(void *ctx, char path[][128], int d, const char *v, int s)
     else if (!strcmp(path[1], "title")) snapf(cs->c[i].title, 512, "%s", v);
 }
 static void get_clients(Clients *cs) { cs->n = 0; char *j = hypr("j/clients"); json_walk(j, clients_cb, cs); free(j); }
+static int active_ws(void) { char *r = hypr("j/activeworkspace"), *p = strstr(r, "\"id\":"); int id = p ? atoi(p + 5) : 0; free(r); return id; }
 static int popups_open(void) {
     static Clients cs; get_clients(&cs);
     for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup")) return 1;
@@ -297,6 +301,11 @@ static int cmd_watch(const char *title) {
         if (!my_addr[0]) sleep_ms(20);
     }
     if (!my_addr[0]) return 0;
+    /* desktop switches (2026-12-03): the popup stays open on its own desktop. A window getting focus on another desktop
+     * is the switch, not a click elsewhere, so it doesn't close the popup; while we're away, hover focus is back to
+     * normal (follow_mouse restored) and turned off again on return */
+    int my_ws = 0, away = 0;
+    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].addr, my_addr)) my_ws = cs.c[i].ws;
     follow(0);   /* no focus dispatch: Hyprland would warp the pointer to the popup's centre */
     const char *me = short_addr(my_addr);
     Str buf = {0}; char rb[8192];
@@ -312,12 +321,17 @@ static int cmd_watch(const char *title) {
             if (arg) {
                 *arg = 0; arg += 2;
                 if (!strcmp(line, "closewindow") && !strcmp(short_addr(arg), me)) finish(0);
+                if (!strcmp(line, "workspacev2") && my_ws > 0) {
+                    int id = atoi(arg);
+                    if (id != my_ws && !away) { away = 1; follow(1); }
+                    else if (id == my_ws && away) { away = 0; follow(0); }
+                }
                 if (!strcmp(line, "activewindowv2") && *arg && strcmp(short_addr(arg), me)) {
                     /* a colour picker opened from System Preferences (lite-theme pick) doesn't close the popup */
                     static Clients cs2; get_clients(&cs2); int keep = 0;
                     for (int i = 0; i < cs2.n; i++)
-                        if (!strcmp(short_addr(cs2.c[i].addr), short_addr(arg)) && strcasestr(cs2.c[i].cls, "zenity")) keep = 1;
-                    if (!keep) finish(1);
+                        if (!strcmp(short_addr(cs2.c[i].addr), short_addr(arg)) && (strcasestr(cs2.c[i].cls, "zenity") || (my_ws > 0 && cs2.c[i].ws != my_ws))) keep = 1;
+                    if (!keep && !(my_ws > 0 && active_ws() != my_ws)) finish(1);
                 }
             }
             line = nl + 1;
@@ -327,9 +341,13 @@ static int cmd_watch(const char *title) {
 }
 
 /* dsh close: close every bar popup (litebar calls this for clicks on the desktop or the bar, 2026-11-30) */
+/* 2026-12-03: only the popups on the desktop you're on (popups left on another desktop stay open there);
+ * `ws N` = the ones on desktop N, `all` = every one */
+static int close_ws = -1;   /* -1 = current desktop, 0 = all */
 static int cmd_close(void) {
     static Clients cs; get_clients(&cs);
-    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup")) close_popup(cs.c[i].addr, 0);
+    int ws = close_ws < 0 ? active_ws() : close_ws;
+    for (int i = 0; i < cs.n; i++) if (!strcmp(cs.c[i].cls, "ds-popup") && (!ws || cs.c[i].ws == ws)) close_popup(cs.c[i].addr, 0);
     return 0;
 }
 
@@ -337,7 +355,14 @@ int main(int argc, char **argv) {
     if (argc < 2) { fputs("usage: dsh popup SIZE CMD... | watch TITLE | close | cursor | activeclass\n", stderr); return 2; }
     if (!strcmp(argv[1], "popup")) return cmd_popup(argc - 2, argv + 2);
     if (!strcmp(argv[1], "watch") && argc > 2) return cmd_watch(argv[2]);
-    if (!strcmp(argv[1], "close")) { if (argc > 2) { slide_ms = atoi(argv[2]); if (slide_ms < 0) slide_ms = 0; } slide_lin = argc > 3 && !strcmp(argv[3], "linear"); return cmd_close(); }
+    if (!strcmp(argv[1], "close")) {   /* dsh close [MS] [linear] [all | ws N] */
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "linear")) slide_lin = 1;
+            else if (!strcmp(argv[i], "all")) close_ws = 0;
+            else if (!strcmp(argv[i], "ws") && i + 1 < argc) close_ws = atoi(argv[++i]);
+            else if (isdigit((unsigned char)argv[i][0])) slide_ms = atoi(argv[i]);
+        }
+        return cmd_close(); }
     if (!strcmp(argv[1], "slideup") && argc > 2) return cmd_slideup(argv[2]);
     if (!strcmp(argv[1], "cursor")) { int x, y; unsetenv("DS_CURSOR"); cursorpos(&x, &y); printf("%d,%d\n", x, y); return 0; }
     if (!strcmp(argv[1], "activeclass")) {
