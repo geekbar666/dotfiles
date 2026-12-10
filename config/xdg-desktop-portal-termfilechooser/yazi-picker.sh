@@ -14,10 +14,12 @@ term() {  # floating foot window (Hyprland rule: class file-picker); plain foot 
     /usr/bin/foot --app-id=file-picker -W 120x32 "$@"
   fi
 }
+# YAZI_PICK_* turn on the clickable Open / Choose this folder / Save here buttons (~/.config/yazi/init.lua)
+if [ "$directory" = 1 ]; then mode=dir; elif [ "$save" = 1 ]; then mode=save; else mode=file; fi
 if [ "$directory" = 1 ]; then
-  term "$yazi" --chooser-file="$out" --cwd-file="$out.1" "$path"
+  term env "YAZI_PICK_MODE=$mode" "YAZI_PICK_OUT=$out" "YAZI_PICK_SAVE=$path" "$yazi" --chooser-file="$out" --cwd-file="$out.1" "$path"
   if [ ! -s "$out" ] && [ -s "$out.1" ]; then cat "$out.1" > "$out"; fi
   rm -f "$out.1"
 else
-  term "$yazi" --chooser-file="$out" "$path"
+  term env "YAZI_PICK_MODE=$mode" "YAZI_PICK_OUT=$out" "YAZI_PICK_SAVE=$path" "$yazi" --chooser-file="$out" "$path"
 fi

@@ -137,6 +137,110 @@ function Current:redraw()
 	}
 end
 
+-- ── Picker buttons (2026-12-10) ─────────────────────────────────────────
+-- Only when yazi runs as the file picker (yazi-picker.sh sets YAZI_PICK_MODE=file|dir|save and
+-- YAZI_PICK_OUT=<chooser file>). Clickable buttons on the bottom edge of the box:
+--   file: [ Open ] = marked files, else the highlighted file (a highlighted folder is entered)
+--         [ Choose this folder ] = the folder you're in
+--   dir:  [ Choose selected ] = marked/highlighted folder   [ Choose this folder ] = the folder you're in
+--   save: [ Save here ] = save with the suggested name in the folder you're in
+-- Delete this block (and the PickerBar line in Tab:build) to remove them.
+local PICK_MODE, PICK_OUT = os.getenv("YAZI_PICK_MODE"), os.getenv("YAZI_PICK_OUT")
+local PICK_SAVE = os.getenv("YAZI_PICK_SAVE") -- save mode: the placeholder file the portal made
+
+local function pick_write(paths)
+	local f = io.open(PICK_OUT, "w")
+	if not f then return ya.notify { title = "Picker", content = "can't write " .. PICK_OUT, timeout = 4, level = "error" } end
+	f:write(table.concat(paths, "\n") .. "\n")
+	f:close()
+	ya.emit("quit", {})
+end
+
+local function pick_targets()
+	local t = {}
+	for _, u in pairs(cx.active.selected) do t[#t + 1] = tostring(u) end
+	local h = cx.active.current.hovered
+	if #t == 0 and h then t[1] = tostring(h.url) end
+	return t, h
+end
+
+local PICK_ACTIONS = {
+	open = function()
+		local t, h = pick_targets()
+		if #cx.active.selected == 0 and h and h.cha.is_dir then return ya.emit("enter", {}) end
+		if #t > 0 then pick_write(t) end
+	end,
+	sel = function()
+		local h = cx.active.current.hovered
+		local t = pick_targets()
+		if #cx.active.selected == 0 and not (h and h.cha.is_dir) then t = { tostring(cx.active.current.cwd) } end
+		pick_write(t)
+	end,
+	cwd = function() pick_write { tostring(cx.active.current.cwd) } end,
+	save = function()
+		local cwd = tostring(cx.active.current.cwd)
+		local name = PICK_SAVE:match("[^/]+$")
+		local dest = cwd .. "/" .. name
+		if dest ~= PICK_SAVE then
+			local stem, ext = name:match("^(.+)(%.[^.]+)$")
+			stem, ext = stem or name, stem and ext or ""
+			local i = 1
+			while io.open(dest, "r") do dest, i = cwd .. "/" .. stem .. "_" .. i .. ext, i + 1 end
+			local ok = os.rename(PICK_SAVE, dest)
+			if not ok then -- other filesystem: make a new placeholder instead
+				local f = io.open(dest, "w")
+				if not f then return ya.notify { title = "Picker", content = "can't save in " .. cwd, timeout = 4, level = "error" } end
+				f:close()
+			end
+		end
+		pick_write { dest }
+	end,
+	cancel = function() ya.emit("quit", {}) end,
+}
+
+local PICK_BUTTONS = ({
+	file = { { "Cancel", "cancel" }, { "Choose this folder", "cwd" }, { "Open", "open", true } },
+	dir  = { { "Cancel", "cancel" }, { "Choose selected", "sel" }, { "Choose this folder", "cwd", true } },
+	save = { { "Cancel", "cancel" }, { "Save here", "save", true } },
+})[PICK_MODE or ""]
+
+PickerBar = { _id = "picker-bar" }
+function PickerBar:new(area, tab) return setmetatable({ _area = area, _tab = tab }, { __index = self }) end
+function PickerBar:reflow() return { self } end
+
+-- buttons right-aligned on the row, one space apart: { x, w, action, primary, label }
+function PickerBar:layout()
+	local out, x = {}, self._area.x + self._area.w - 1
+	for i = #PICK_BUTTONS, 1, -1 do
+		local b = PICK_BUTTONS[i]
+		local label = " " .. b[1] .. " "
+		local w = ui.width(label)
+		x = x - w
+		if x < self._area.x + 1 then break end
+		table.insert(out, 1, { x = x, w = w, action = b[2], primary = b[3], label = label })
+		x = x - 1
+	end
+	return out
+end
+
+function PickerBar:redraw()
+	local out = {}
+	for _, b in ipairs(self:layout()) do
+		local st = b.primary and ui.Style():fg("#000000"):bg("#ffffff"):bold() or ui.Style():fg("#ffffff"):bg("#3a3a3a")
+		out[#out + 1] = ui.Line(ui.Span(b.label):style(st)):area(ui.Rect { x = b.x, y = self._area.y, w = b.w, h = 1 })
+	end
+	return out
+end
+
+function PickerBar:click(event, up)
+	if up or event.is_middle or event.is_right then return end
+	for _, b in ipairs(self:layout()) do
+		if event.x >= b.x and event.x < b.x + b.w then return PICK_ACTIONS[b.action]() end
+	end
+end
+function PickerBar:scroll(event, step) end
+function PickerBar:touch(event, step) end
+
 -- ── Square box around header + list ─────────────────────────────────────
 function Tab:build()
 	local box = self._chunks[2]
@@ -154,6 +258,10 @@ function Tab:build()
 		Preview:new(self._pbox.w > 2 and self._pbox:pad(ui.Pad(1, 1, 1, 2)) or self._pbox, self._tab),
 		Markers:new(chunks, self._tab),
 	}
+	if PICK_BUTTONS and PICK_OUT and box.h > 2 then
+		local row = ui.Rect { x = box.x + 1, y = box.y + box.h - 1, w = math.max(0, box.w - 2), h = 1 }
+		self._children[#self._children + 1] = PickerBar:new(row, self._tab)
+	end
 end
 
 function Tab:redraw()
