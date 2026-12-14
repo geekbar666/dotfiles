@@ -5,7 +5,7 @@
   "mouseNatural": false,
   "tpNatural": false,
   "tpTap": true,
-  "tpDwt": false,
+  "tpDwt": true,
   "tpScroll": 1.0,
   "nightOn": false,
   "nightTemp": 2500,
