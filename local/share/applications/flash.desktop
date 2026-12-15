@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Flashcards
+Comment=Study the decks in ~/flashcards (flash)
+Exec=footclient --app-id=flash -T Flashcards flash
+Icon=accessories-dictionary
+Terminal=false
+Categories=Education;

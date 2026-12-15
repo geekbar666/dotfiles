@@ -1,0 +1,62 @@
+Last row [0 0 0 | 5] after row reducing - No solution (it says 0 = 5)
+Last row [0 0 0 | 0] after row reducing - Infinitely many solutions (free variable)
+Inverse of 2x2 [a b; c d] - 1/(ad − bc) × [d −b; −c a] (swap diagonal, negate off-diagonal, divide by det)
+det(AB) - det(A) × det(B) (multiply, never add)
+det(kA) for an n×n matrix - k^n × det(A)
+(AB)^T - B^T A^T (order flips)
+How to show M is symmetric - Show M^T = M
+Rotation counterclockwise by θ - [cos θ −sin θ; sin θ cos θ] (minus on top)
+Reflection in y = x - [0 1; 1 0] (swaps x and y)
+Reflection in the y-axis - [−1 0; 0 1]
+Reflection in the x-axis - [1 0; 0 −1]
+Dot product (a, b, c) · (d, e, f) - ad + be + cf (multiply matching entries, then add)
+Cosine of the angle between u and v - (u · v) / (‖u‖ ‖v‖), don't take cos^-1
+Length of projection of u onto v - |u · v| / ‖v‖
+Distance from point to plane ax + by + cz = d - |a·x0 + b·y0 + c·z0 − d| / √(a^2 + b^2 + c^2)
+De Moivre's theorem - z^n = r^n (cos nθ + i sin nθ)
+θ for 1 − √3 i - −60° (quadrant 4, reference angle 60°)
+Find values of a for no / one / infinite solutions - Augmented matrix, row reduce until last row is [0 0 (stuff with a) | (stuff with a)], factor the z entry; z entry ≠ 0 → one solution; z entry = 0 and right side ≠ 0 → none; both = 0 → infinite
+Solve a system / find the general solution - Row reduce to REF, set columns with no leading 1 as free (t, s), back-substitute, write as a vector split by t and s
+Find the basic solutions of a homogeneous system - Row reduce [A | 0], set free variables to s and t, split the vector by letter; each vector is a basic solution
+Network flow: find all flows - At each node write flow in = flow out, row reduce, set the free flow to t, write each flow in terms of t
+Network flow: max and min of each branch - Set every flow ≥ 0, solve each inequality for t, take the tightest range, plug both ends of t into each flow
+Prove an expression like B^T B is symmetric - Take its transpose, use (XY)^T = Y^T X^T and (X^T)^T = X, show you get the original back
+Find A from an equation like (I + 2A^T)^-1 = M - Peel layers: invert both sides (2x2 formula), subtract I, divide by 2, transpose to get A
+Find the inverse of a 3x3 matrix - Row reduce [A | I] until the left side is I; the right side is A^-1
+Solve Ax = b using an inverse - x = A^-1 b
+Multiply two matrices - Each entry = row of the first × column of the second (multiply matching entries, add)
+Find det of a 3x3 - Expand along the row or column with the most zeros, using signs [+ − +; − + −; + − +] and 2x2 minors
+Find det(kA^2 A^T) type questions - Split into a product: k^n × det(A)^2 × det(A); multiply, never add
+Find det after rows or columns are scaled / negated - Pull out each factor and multiply them all by the original det
+Find det after row operations - Swap: × (−1); multiply row by k: × k; add a multiple of a row: no change
+Is A invertible? - Find det(A); invertible if det ≠ 0
+Standard matrix of S(x, y, z) = (…) - Each row = coefficients of x, y, z in one output; write 0 for missing variables
+Standard matrix of a composition "T followed by R" - Write each matrix, multiply R × T (second one on the left)
+Find eigenvalues - Build λI − A (flip signs of A, add λ to diagonal), expand det along the row or column with most zeros, factor, solve = 0
+Find eigenvectors - For each λ, plug it into λI − A, row reduce, set free variables to s and t, split the vector by letter
+Is A diagonalizable? Find P and D - Find eigenvalues, find eigenvectors; if n×n matrix has n eigenvectors it's diagonalizable; P = eigenvectors as columns, D = matching eigenvalues, same order
+Find A^n using diagonalization - A^n = P D^n P^-1 (raise each diagonal entry of D to n)
+Length of a vector / unit vector - ‖v‖ = √(x^2 + y^2 + z^2); unit vector = v / ‖v‖
+Find the angle between u and v - cos^-1 of (u · v) / (‖u‖ ‖v‖)
+Are two vectors perpendicular? - Check u · v = 0
+Projection vector of u onto v - (u · v / ‖v‖^2) × v
+Is a triangle right-angled? - Find the 3 side vectors (end − start), dot each pair; any dot product = 0 means a right angle
+Area of a triangle with vertices P, Q, R - (1/2) × ‖PQ × PR‖
+Area of a parallelogram - ‖u × v‖
+Volume of a parallelepiped - |u · (v × w)|
+Find the cross product - Determinant [i j k; u; v] → i(…) − j(…) + k(…), minus on j
+Plane through 3 points - n = PQ × PR, plug n and point P into a(x − x0) + b(y − y0) + c(z − z0) = 0, simplify to ax + by + cz = d, check with another point
+Plane with a given normal through a point - a(x − x0) + b(y − y0) + c(z − z0) = 0, simplify
+Vector equation of a line through P and Q - (x, y, z) = P + t(Q − P)
+Parametric equations of a line - x = x0 + t·a, y = y0 + t·b, z = z0 + t·c
+Do two lines intersect? - Set their equations equal, solve for both parameters from two coordinates, check the third; if it fails they don't intersect
+Distance between parallel planes - Pick a point on plane 1 (set y = 0, z = 0, solve x), use the point-to-plane formula with plane 2
+Distance from a point to a line - Vector from a point on the line to the point = u; distance = ‖u − proj_d(u)‖
+Add / multiply complex numbers - Combine real and i parts; when multiplying, FOIL and replace i^2 with −1
+Divide complex numbers (write as a + bi) - Multiply top and bottom by the conjugate of the bottom, replace i^2 with −1, split into a + bi
+Modulus and conjugate - |a + bi| = √(a^2 + b^2), plain numbers only, never square i; conjugate = a − bi
+Write a complex number in polar form - r = √(a^2 + b^2), θ = tan^-1(b/a) adjusted for quadrant, z = r(cos θ + i sin θ)
+Large power like (1 − √3 i)^25 - Polar form, De Moivre: r^n (cos nθ + i sin nθ), reduce angle by ±360°, convert back to a + bi
+Multiply / divide in polar form - Multiply: multiply r's, add angles; divide: divide r's, subtract angles
+Find the nth roots of a complex number - r^(1/n) at angles (θ + 360°k)/n for k = 0, 1, …, n − 1
+Solve a quadratic with complex roots - Quadratic formula; if b^2 − 4ac < 0, √(negative) = i√(positive)
