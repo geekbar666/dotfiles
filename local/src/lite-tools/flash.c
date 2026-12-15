@@ -1,13 +1,14 @@
 /* flash: flashcards in the terminal, lite look (2026-12-15).
  * flash [DECK.txt]   no argument = the decks in ~/flashcards (one is opened right away, several = pick one).
  * Deck file: one card per line, "question - answer" (split at the first " - "); blank lines and # lines skipped.
+ * Indented lines under a card = its own wrong answers for multiple choice (up to 3; missing ones are taken from other cards).
  * a^2, A^T, A^-1, r^(1/n) are shown as superscripts.
  * Modes: Flashcards (up/down flip, left/right move, m mix, o order), Multiple choice (1-4), Quiz (type, Enter, y/n). */
 #include "lt.h"
 #include <glob.h>
 
 #define MAXC 2000
-typedef struct { char *q, *a; } Card;
+typedef struct { char *q, *a, *w[3]; int nw; } Card;
 static Card deck[MAXC]; static int nd;
 static char deckname[256];
 
@@ -39,10 +40,12 @@ static int load(const char *path) {
     char *t = slurp(path); if (!t) return 0;
     nd = 0;
     for (char *l = strtok(t, "\n"); l && nd < MAXC; l = strtok(NULL, "\n")) {
+        int indented = *l == ' ' || *l == '\t';
         l = trim(l); if (!*l || *l == '#') continue;
+        if (indented) { if (nd && deck[nd - 1].nw < 3) { Card *c = &deck[nd - 1]; c->w[c->nw++] = supify(l); } continue; }
         char *m = strstr(l, " - "); if (!m) continue;
         *m = 0;
-        deck[nd].q = supify(trim(l)); deck[nd].a = supify(trim(m + 3)); nd++;
+        deck[nd].q = supify(trim(l)); deck[nd].a = supify(trim(m + 3)); deck[nd].nw = 0; nd++;
     }
     free(t);
     const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
@@ -104,7 +107,9 @@ static int scroll;                                  /* done screen */
 static void shuffle(int *a, int n) { for (int i = n - 1; i > 0; i--) { int j = rand() % (i + 1), t = a[i]; a[i] = a[j]; a[j] = t; } }
 static void cards_order(int mix) { for (int i = 0; i < nd; i++) ord[i] = i; if (mix) shuffle(ord, nd); ci = 0; flipped = 0; }
 static void mc_setup(void) {
-    int c = list[pos]; opt[0] = c; nopt = 1;
+    /* options: the answer (opt = -1), the card's own wrong answers (opt = -2 - k), then other cards' answers */
+    int c = list[pos]; opt[0] = -1; nopt = 1;
+    for (int k = 0; k < deck[c].nw && nopt < 4; k++) opt[nopt++] = -2 - k;
     int pool[MAXC], np = 0; for (int i = 0; i < nd; i++) if (i != c && strcmp(deck[i].a, deck[c].a)) pool[np++] = i;
     shuffle(pool, np);
     for (int i = 0; i < np && nopt < 4; i++) opt[nopt++] = pool[i];
@@ -151,6 +156,7 @@ static void draw_cards(void) {
     int y = by + (bh - n) / 2;
     for (int i = 0; i < n; i++) center(y + i, wl[i], flipped ? 0 : A_BOLD);
 }
+static const char *opt_text(int o) { Card *c = &deck[list[pos]]; return o == -1 ? c->a : o <= -2 ? c->w[-2 - o] : deck[o].a; }
 static void draw_mc(void) {
     char t[300], r[64]; snapf(t, sizeof t, " %s · Multiple choice ", deckname);
     frame(t, picked < 0 ? " 1-4 pick  esc back " : " enter next  esc back ");
@@ -160,18 +166,18 @@ static void draw_mc(void) {
     for (int i = 0; i < n; i++) put(y++, 4, wl[i], A_BOLD);
     y++;
     for (int k = 0; k < nopt; k++) {
-        int ok = opt[k] == list[pos], a = 0;
+        int ok = opt[k] == -1, a = 0;
         char mark[16]; snapf(mark, sizeof mark, " %d ", k + 1);
         if (picked >= 0 && ok) { snapf(mark, sizeof mark, " ✓ "); a = A_BOLD; }
         else if (picked == k) { snapf(mark, sizeof mark, " ✗ "); a = A_GREY; }
         else if (picked >= 0) a = A_GREY;
-        n = wrap(deck[opt[k]].a, W - 12);
+        n = wrap(opt_text(opt[k]), W - 12);
         opt_y0[k] = y;
         put(y, 4, mark, picked >= 0 && ok ? A_REV | A_BOLD : A_REV * (picked < 0) | A_GREY * (picked >= 0));
         for (int i = 0; i < n && y < H - 2; i++) put(y++, 8, wl[i], a);
         opt_y1[k] = y; y++;
     }
-    if (picked >= 0 && y < H - 1) put(H - 3 < y ? y : H - 3, 4, opt[picked] == list[pos] ? "Right." : "Not that one.", A_BOLD);
+    if (picked >= 0 && y < H - 1) put(H - 3 < y ? y : H - 3, 4, opt[picked] == -1 ? "Right." : "Not that one.", A_BOLD);
 }
 static void draw_quiz(void) {
     char t[300], r[64]; snapf(t, sizeof t, " %s · Quiz ", deckname);
@@ -287,7 +293,7 @@ int main(int argc, char **argv) {
                 int p = -1;
                 if (k >= '1' && k < '1' + nopt) p = k - '1';
                 if (click) for (int i = 0; i < nopt; i++) if (m_y >= opt_y0[i] && m_y < opt_y1[i]) p = i;
-                if (p >= 0) { picked = p; if (opt[p] == list[pos]) right++; else missed[nmiss++] = list[pos]; }
+                if (p >= 0) { picked = p; if (opt[p] == -1) right++; else missed[nmiss++] = list[pos]; }
             } else if (k == K_ENTER || k == K_RIGHT || k == ' ' || k == 'l' || click) run_next();
         } else if (mode == QUIZ) {
             if (k == K_ESC) mode = MENU;
